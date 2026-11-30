@@ -185,6 +185,8 @@ public final class StandSession {
         /// Once it is ready, the brain is asked what the notes cover, so that Stand knows
         /// what is worth looking up. Starting waits this long for that, at most, and goes without.
         public var outlineSeconds = 6.0
+        /// With syntheticsSheet on: how long starting waits for the employee's sheet, then goes without.
+        public var sheetSeconds = 45.0
         /// When an interruption leaves at least this much generated speech unheard, Stand is
         /// told the last words that were heard. 0 turns that off.
         public var tellWhereCutAfter = 1.5
@@ -317,6 +319,17 @@ public final class StandSession {
     private let voiceKey: (() throws -> String)?
     private var employeeIdentity: EmployeeVoiceIdentity?
     private var employeeGate = EmployeeSpeechGate()
+    private var sheetNote: String?
+    /// Whether the employee turn now playing was permitted by the sheet rather than an answer.
+    private var employeeTurnFromSheet = false
+    public static let sheetLimit = 1500
+    /// The employee's sheet as written, or nil: NONE, empty or too long means no sheet.
+    public static func acceptedSheet(_ text: String) -> String? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= sheetLimit, !text.uppercased().hasPrefix("NONE"),
+              !text.hasPrefix("NOT FOUND") else { return nil }
+        return text
+    }
     private var employeeFragments = ""
     private var employeePlaybackText = ""
     private var employeeBlockedThisTurn = false
@@ -638,6 +651,24 @@ public final class StandSession {
             employeeIdentity = identity
             speakerName = identity.name
         }
+        // Stand #5 trial, opt-in: the employee writes, before the meeting, what its voice may say
+        // without asking again. Without a sheet (setting off, NONE, too long or too slow) nothing changes.
+        var sheet: String?
+        if let employee = brain as? EmployeeBrain, brainSettings.syntheticsSheet,
+           let ask = try? Project.read("prompts/synthetics-sheet-request.txt", root: root) {
+            onUpdate?(.brainBusy("the employee is writing its meeting sheet"))
+            let asked = now
+            let said = await Self.within(settings.sheetSeconds) { try? await employee.answer(ask) }
+            if case .some(.some(let text)) = said {
+                sheet = Self.acceptedSheet(text)
+                sheetNote = sheet == nil ? "none: the employee wrote NONE, nothing, or more than \(Self.sheetLimit) characters"
+                    : String(format: "%.1f s, %d characters", now - asked, sheet!.count)
+            } else {
+                if said == nil { employee.giveUp() }
+                sheetNote = String(format: "none: no sheet after %.0f s", settings.sheetSeconds)
+            }
+            employeeGate = EmployeeSpeechGate(sheet: sheet != nil)
+        }
         var prompterProblem: String?
         if let prompterStarting {
             prompterProblem = await Self.within(settings.brainStartSeconds) { await prompterStarting.value }
@@ -685,7 +716,7 @@ public final class StandSession {
         }
         let instructions = try Project.instructions(root: root, talk: settings.talk, brief: settings.brief, canLookUp: brain != nil,
                                                     notesOutline: outline, canAskHuman: settings.canAskHuman, screen: screen != nil,
-                                                    identity: employeeIdentity)
+                                                    identity: employeeIdentity, sheet: sheet)
         beginText = try Project.stageManagerBegin(root: root)
         carryOnText = try Project.stageManagerCarryOn(root: root)
         if !attending, settings.handsSections {
@@ -794,6 +825,7 @@ public final class StandSession {
                 + (settings.contextLimit == nil ? String(format: "at least the last %g minutes", settings.rememberMinutes) : "what fits beside them") }
                 ?? "the voice model keeps all the service lets it")
             if let outline { record("notes_outline", detail: outline) }
+            if let sheetNote { record("synthetics_sheet", detail: sheetNote) }
             if let prompterProblem { record("brain_problem", detail: "the prompter: \(prompterProblem)") }
             if let watchProblem { record("brain_problem", detail: "the watch: \(watchProblem)") }
             if let watch { record("watch", detail: watch.summary) }
@@ -2109,6 +2141,7 @@ public final class StandSession {
     private func play(_ pcm: Data) {
         if employeeMode {
             guard employeeGate.mayPlay else { employeeSpeechBlocked(); return }
+            if !employeeAudioWasQueued, employeeGate.fromSheet { employeeTurnFromSheet = true }
             employeeAudioWasQueued = true
         }
         let t = now
@@ -2941,11 +2974,13 @@ public final class StandSession {
         if !pending.isEmpty {
             (brain as? EmployeeBrain)?.observe(.spoken(pending, played: false, cutAt: now))
         }
+        if employeeTurnFromSheet, !pending.isEmpty { record("from_sheet", detail: "(cut off) " + pending) }
         employeeFragments = ""
         employeePlaybackText = ""
         employeeBlockedThisTurn = false
         employeeAudioWasQueued = false
         employeePlaybackGeneration += 1
+        employeeTurnFromSheet = false
         employeeGate.revoke()
     }
 
@@ -2953,6 +2988,12 @@ public final class StandSession {
         let text = employeeFragments, generation = employeePlaybackGeneration
         let delay = max(0, playUntil - now)
         employeeFragments = ""
+        if employeeTurnFromSheet, !text.isEmpty {
+            // Said from the sheet, with no answer for this turn: kept apart in the log, and
+            // reaches the employee as spoken like every other turn.
+            record("from_sheet", detail: text)
+        }
+        employeeTurnFromSheet = false
         if !text.isEmpty, employeeAudioWasQueued, held == nil {
             employeePlaybackText = text
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in

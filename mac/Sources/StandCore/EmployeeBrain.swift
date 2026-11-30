@@ -25,16 +25,26 @@ public protocol EmployeeBrain: Brain {
 /// One correlated employee answer permits one voice turn. Never permits speech on a
 /// timeout, old answer, interruption, new request or reconnection. Content fidelity
 /// inside the permitted turn is still a voice-model property, not proven by this gate.
+///
+/// Opt-in sheet mode (`syntheticsSheet`, off by default): when the employee wrote a sheet
+/// before the meeting, it approved those words in advance, so a voice turn may also play
+/// while no look-up is outstanding. Such a turn is `fromSheet`; Stand logs it and passes
+/// its words back to the employee as spoken. Without a sheet the gate is as above.
 public struct EmployeeSpeechGate {
     private var requested: String?
-    public private(set) var mayPlay = false
-    public init() {}
-    public mutating func request(_ id: String) { requested = id; mayPlay = false }
+    private var authorized = false
+    /// True only when the employee supplied a sheet and the setting is on.
+    public let sheet: Bool
+    public init(sheet: Bool = false) { self.sheet = sheet }
+    public var mayPlay: Bool { authorized || fromSheet }
+    /// A turn the sheet permits: sheet mode, no correlated answer, no look-up outstanding.
+    public var fromSheet: Bool { sheet && !authorized && requested == nil }
+    public mutating func request(_ id: String) { requested = id; authorized = false }
     @discardableResult public mutating func authorize(_ id: String) -> Bool {
         guard requested == id else { return false }
-        mayPlay = true
+        authorized = true
         return true
     }
-    public mutating func revoke() { requested = nil; mayPlay = false }
-    public mutating func voiceTurnEnded() { if mayPlay { revoke() } }
+    public mutating func revoke() { requested = nil; authorized = false }
+    public mutating func voiceTurnEnded() { if authorized { revoke() } }
 }
