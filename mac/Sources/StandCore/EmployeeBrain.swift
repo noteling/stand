@@ -55,6 +55,8 @@ public struct EmployeeSpeechGate {
     public func fromSheet(lookUpOutstanding: Bool) -> Bool {
         sheet && !authorized && requested == nil && !lookUpOutstanding
     }
+    /// The call whose answer would permit the next turn, while it has not been revoked.
+    public var requestedID: String? { requested }
     public mutating func request(_ id: String) { requested = id; authorized = false }
     @discardableResult public mutating func authorize(_ id: String) -> Bool {
         guard requested == id else { return false }
