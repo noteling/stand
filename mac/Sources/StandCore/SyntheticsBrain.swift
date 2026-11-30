@@ -13,8 +13,8 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         get { callbacks.lock(); defer { callbacks.unlock() }; return endedCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; endedCallback = newValue }
     }
-    private var withdrawnCallback: (@Sendable () -> Void)?
-    public var onSheetWithdrawn: (@Sendable () -> Void)? {
+    private var withdrawnCallback: (@Sendable (Bool) -> Void)?
+    public var onSheetWithdrawn: (@Sendable (Bool) -> Void)? {
         get { callbacks.lock(); defer { callbacks.unlock() }; return withdrawnCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; withdrawnCallback = newValue }
     }
@@ -233,11 +233,9 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                 guard let request = pending, line["id"] as? String == request.id else { continue }
                 pending = nil; request.done.resume(throwing: StandError("The meeting changed; ask the employee again."))
             case "sheet_withdrawn":
-                // stand#9: final for the meeting; Stand decides what it means (nothing without a sheet).
-                guard line["meeting"] as? String == meeting else {
-                    fail("The employee sent an invalid protocol line."); return
-                }
-                onSheetWithdrawn?()
+                // stand#9: final for the meeting; Stand decides what it means (nothing without a
+                // sheet). Never ends the meeting, not even when it names another meeting or none.
+                onSheetWithdrawn?(line["meeting"] as? String == meeting)
             case "ended": fail("The employee meeting ended.")
             case "error": fail("Employee meeting refused: \(line["message"] as? String ?? "unknown error")")
             default: fail("The employee sent an unsupported protocol line.")

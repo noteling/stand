@@ -281,7 +281,7 @@ enum SyntheticsProbe {
         let session: StandSession, employee: ProbeEmployee, voice = ProbeVoice()
         let played = Counter(), flushes = Counter()
         private let scratch: URL
-        init(root: URL, sheetSetting: Bool, sheetText: String? = nil) async throws {
+        init(root: URL, sheetSetting: Bool, sheetText: String? = nil, prepare: (ProbeEmployee) -> Void = { _ in }) async throws {
             let manager = FileManager.default
             scratch = manager.temporaryDirectory.appendingPathComponent("stand-withdraw-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -289,7 +289,7 @@ enum SyntheticsProbe {
                 try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
             }
             if sheetSetting { try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json")) }
-            let employee = ProbeEmployee(); employee.sheetText = sheetText
+            let employee = ProbeEmployee(); employee.sheetText = sheetText; prepare(employee)
             self.employee = employee
             var settings = StandSession.Settings()
             settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
@@ -491,15 +491,39 @@ enum SyntheticsProbe {
             report("11 no sheet: logged", logged == ["withdrawn: ignored, no sheet in force"], "log \(logged)")
             m.close()
         }
-        // 13. Twice: the second is a no-op apart from its log line.
+        // 13/16. Twice (duplicate): the second is a no-op apart from its log line.
         do {
             let m = try await SheetMeeting(root: root, sheetSetting: true)
             m.employee.withdraw(); m.employee.withdraw(); _ = m.session.log
             let told = m.voice.informs.filter { $0 == withdrawnText }.count
             let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
-            report("13 twice: stays", !m.session.closed && m.idleTurn("x") == 0, "closed \(m.session.closed)")
-            report("13 twice: once", told == 1 && logged == ["withdrawn after 0 sheet turns", "withdrawn: ignored, already withdrawn"],
+            report("16 duplicate: stays", !m.session.closed && m.idleTurn("x") == 0, "closed \(m.session.closed)")
+            report("16 duplicate: once", told == 1 && logged == ["withdrawn after 0 sheet turns", "withdrawn: ignored, already withdrawn"],
                    "informs \(told), log \(logged)")
+            m.close()
+        }
+        // 17. A withdrawal before the sheet ask is answered: no sheet in force yet, so it is logged
+        // and does nothing; the sheet that then arrives is in force as usual.
+        do {
+            let employee = { (e: ProbeEmployee) in e.withdrawWhileWritingSheet = true }
+            let m = try await SheetMeeting(root: root, sheetSetting: true, prepare: employee)
+            _ = m.session.log
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("17 before the sheet is answered", !m.session.closed && logged == ["withdrawn: ignored, no sheet in force"] && bytes > 0
+                   && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+                   "closed \(m.session.closed), log \(logged), sheet turn played \(bytes)")
+            m.close()
+        }
+        // 18. A withdrawal naming another meeting (or none): logged, nothing else; the sheet stays.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.employee.withdraw(forThisMeeting: false); _ = m.session.log
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("18 another meeting", !m.session.closed && logged == ["withdrawn: ignored, another meeting"] && bytes > 0
+                   && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+                   "closed \(m.session.closed), log \(logged), sheet turn played \(bytes)")
             m.close()
         }
         // 14. Setting off: the voice instructions and the ask are as before (no sheet, no purpose).
@@ -524,7 +548,7 @@ enum SyntheticsProbe {
             report("15 outstanding look-up", answered == pcm && idle == 0, "answer played \(answered), idle after \(idle)")
             m.close()
         }
-        // 17. A sheet turn cut earlier leaves nothing behind: a later withdrawal while an
+        // 20. A sheet turn cut earlier leaves nothing behind: a later withdrawal while an
         // answered turn plays cuts nothing.
         do {
             let m = try await SheetMeeting(root: root, sheetSetting: true)
@@ -536,10 +560,10 @@ enum SyntheticsProbe {
             m.employee.withdraw(); _ = m.session.log
             m.voice.emit(.turnComplete); _ = m.session.log
             try await wait("answered turn played") { m.employee.spokenObservations.contains { $0.text == "Larch." && $0.played } }
-            report("17 earlier cut leaves no sheet turn", m.flushes.value == flushesBefore, "flushed \(m.flushes.value > flushesBefore)")
+            report("20 earlier cut leaves no sheet turn", m.flushes.value == flushesBefore, "flushed \(m.flushes.value > flushesBefore)")
             m.close()
         }
-        // 16. A second sheet turn generated while the first still plays: both cut, both logged once.
+        // 19. A second sheet turn generated while the first still plays: both cut, both logged once.
         for (name, disturb) in [("withdrawn", { (m: SheetMeeting) in m.employee.withdraw() }),
                                 ("interrupted", { (m: SheetMeeting) in m.voice.emit(.interrupted) })] {
             let m = try await SheetMeeting(root: root, sheetSetting: true)
@@ -549,7 +573,7 @@ enum SyntheticsProbe {
             try? await Task.sleep(nanoseconds: 300_000_000)
             let entries = m.entries("from_sheet").sorted()
             let unplayed = Set(m.employee.spokenObservations.filter { !$0.played && $0.cutAt != nil }.map(\.text))
-            report("16 two turns queued, \(name)", entries == ["(cut off) I am Aster.", "(cut off) I work on Larch."]
+            report("19 two turns queued, \(name)", entries == ["(cut off) I am Aster.", "(cut off) I work on Larch."]
                    && unplayed == ["I am Aster.", "I work on Larch."], "from_sheet \(entries), passed back cut \(unplayed.sorted())")
             m.close()
         }
@@ -618,11 +642,12 @@ for raw in sys.stdin:
         emit(type="ended")
         break
     if line["type"]!="ask": continue
-    if mode in ("withdraw","withdraw-other","bogus"):
+    if mode in ("withdraw","withdraw-other","withdraw-nomeeting","bogus"):
         emit(type="answer",id=line["id"],rev=line["rev"],text="purpose=%s"%line.get("purpose"))
         if mode=="bogus": emit(type="bogus")
         elif line.get("purpose")=="sheet":
-            emit(type="sheet_withdrawn",meeting=first["meeting"] if mode=="withdraw" else "stand-other")
+            if mode=="withdraw-nomeeting": emit(type="sheet_withdrawn")
+            else: emit(type="sheet_withdrawn",meeting=first["meeting"] if mode=="withdraw" else "stand-other")
         continue
     if mode=="crash": raise SystemExit(3)
     if mode=="timeout": continue
@@ -662,24 +687,27 @@ for raw in sys.stdin:
             let ended = await brain.end()
             try check(ended, "owned fixture process must exit: " + mode)
         }
-        // stand#9: the sheet ask is marked, `sheet_withdrawn` for this meeting is passed on and
-        // ends nothing; for another meeting, or any unknown line, the meeting ends as before.
+        // stand#9: the sheet ask is marked; `sheet_withdrawn` is passed on and never ends the
+        // meeting, marked as not this meeting's when it names another meeting or none (18);
+        // any unknown line still ends the meeting as before.
         var failed: [String] = []
-        for mode in ["withdraw", "withdraw-other", "bogus"] {
+        for mode in ["withdraw", "withdraw-other", "withdraw-nomeeting", "bogus"] {
             let brain = SyntheticsBrain(command: [python, script.path, mode], home: directory.path, keyFile: "fixture-key-path",
                                          brief: "fixture", startSeconds: 1, answerSeconds: 1)
             let withdrawn = Counter(), ended = Counter()
-            brain.onSheetWithdrawn = { withdrawn.add(1) }
+            let other = Counter()
+            brain.onSheetWithdrawn = { forThis in (forThis ? withdrawn : other).add(1) }
             brain.onMeetingEnded = { _ in ended.add(1) }
             let started = await brain.start()
             try check(started == nil, "valid startup: " + mode)
             let first = try? await (mode == "bogus" ? brain.answer("current") : brain.answer("sheet", purpose: "sheet"))
             try? await Task.sleep(nanoseconds: 200_000_000)
             let second = try? await brain.answer("current")
-            let ok: Bool, detail = "first \(first ?? "-"), second \(second ?? "-"), withdrawn \(withdrawn.value), ended \(ended.value)"
+            let ok: Bool, detail = "first \(first ?? "-"), second \(second ?? "-"), withdrawn \(withdrawn.value), other \(other.value), ended \(ended.value)"
             switch mode {
-            case "withdraw": ok = first == "purpose=sheet" && second == "purpose=None" && withdrawn.value == 1 && ended.value == 0
-            default: ok = withdrawn.value == 0 && ended.value == 1 && second == nil
+            case "withdraw": ok = first == "purpose=sheet" && second == "purpose=None" && withdrawn.value == 1 && other.value == 0 && ended.value == 0
+            case "bogus": ok = withdrawn.value == 0 && other.value == 0 && ended.value == 1 && second == nil
+            default: ok = first == "purpose=sheet" && second == "purpose=None" && withdrawn.value == 0 && other.value == 1 && ended.value == 0
             }
             print("\(ok ? "PASS" : "FAIL") Floor line \(mode): \(detail)")
             if !ok { failed.append(mode) }
@@ -700,7 +728,7 @@ for raw in sys.stdin:
         var onAsk: (@Sendable (BrainAsk) async -> Bool)?
         var onActivity: (@Sendable (String) -> Void)?
         var onMeetingEnded: (@Sendable (String) -> Void)?
-        var onSheetWithdrawn: (@Sendable () -> Void)?
+        var onSheetWithdrawn: (@Sendable (Bool) -> Void)?
         let summary = "fixture employee"
         let identity: EmployeeVoiceIdentity? = .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: [])
         private let lock = NSLock()
@@ -713,7 +741,9 @@ for raw in sys.stdin:
         private var asked: [(question: String, purpose: String?)] = []
         var questions: [(question: String, purpose: String?)] { lock.lock(); defer { lock.unlock() }; return asked }
         /// The employee withdraws its sheet, as Floor's `sheet_withdrawn` line delivers it.
-        func withdraw() { onSheetWithdrawn?() }
+        func withdraw(forThisMeeting: Bool = true) { onSheetWithdrawn?(forThisMeeting) }
+        /// Withdraws while the sheet request is still unanswered, then answers it.
+        var withdrawWhileWritingSheet = false
         var spokenObservations: [(text: String, played: Bool, cutAt: Double?)] { lock.lock(); defer { lock.unlock() }; return spoken }
         var answering: Bool { lock.lock(); defer { lock.unlock() }; return inFlight > 0 }
         func observe(_ observation: MeetingObservation) {
@@ -727,6 +757,10 @@ for raw in sys.stdin:
         private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
         func answer(_ question: String, purpose: String) async throws -> String {
             lock.lock(); asked.append((question, purpose)); lock.unlock()
+            if purpose == "sheet", withdrawWhileWritingSheet {
+                onSheetWithdrawn?(true)
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
             if purpose == "sheet", let sheetText { return sheetText }
             return try await reply(question)
         }

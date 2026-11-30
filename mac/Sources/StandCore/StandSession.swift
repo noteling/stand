@@ -618,10 +618,12 @@ public final class StandSession {
                     self.finish("The employee meeting ended: " + reason)
                 }
             }
-            employee.onSheetWithdrawn = { [weak self] in
+            employee.onSheetWithdrawn = { [weak self] forThisMeeting in
                 self?.queue.async {
-                    guard let self, self.isOpen, !self.isClosed else { return }
-                    self.withdrawSheet()
+                    // Not gated on isOpen: a line that comes while the sheet is still being
+                    // written finds no sheet in force and is logged, like any other stray one.
+                    guard let self, !self.isClosed else { return }
+                    self.withdrawSheet(forThisMeeting: forThisMeeting)
                 }
             }
         }
@@ -2990,7 +2992,11 @@ public final class StandSession {
     /// stand#9: the employee withdrew its sheet. No sheet turn plays again in this meeting; a
     /// sheet turn the room is hearing now is cut at once, as hush cuts; an answered turn plays on.
     /// The old words stay in the voice's instructions: the gate, not the voice, holds this.
-    private func withdrawSheet() {
+    private func withdrawSheet(forThisMeeting: Bool) {
+        guard forThisMeeting else {
+            record("synthetics_sheet", detail: "withdrawn: ignored, another meeting")
+            return
+        }
         guard employeeMode, employeeGate.sheet else {
             record("synthetics_sheet", detail: sheetWithdrawn ? "withdrawn: ignored, already withdrawn" : "withdrawn: ignored, no sheet in force")
             return

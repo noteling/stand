@@ -19,8 +19,9 @@ public enum MeetingObservation: Sendable {
 public protocol EmployeeBrain: Brain {
     var identity: EmployeeVoiceIdentity? { get }
     var onMeetingEnded: (@Sendable (String) -> Void)? { get set }
-    /// The employee withdrew its meeting sheet (stand#9). Final for the meeting.
-    var onSheetWithdrawn: (@Sendable () -> Void)? { get set }
+    /// The employee withdrew its meeting sheet (stand#9). Final for the meeting. The flag says
+    /// whether the line named this meeting; one that doesn't is a no-op Stand only logs.
+    var onSheetWithdrawn: (@Sendable (_ forThisMeeting: Bool) -> Void)? { get set }
     func observe(_ observation: MeetingObservation)
     /// An answer whose request carries what it is for (`"purpose":"sheet"` for the sheet).
     func answer(_ question: String, purpose: String) async throws -> String
