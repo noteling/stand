@@ -481,7 +481,7 @@ enum SyntheticsProbe {
         do {
             let m = try await meeting(sheet: true); defer { m.close() }
             m.voice.emit(.lookUp(id: "a8", question: "slow: did M2 slip?")); _ = m.session.log
-            m.voice.emit(.lookUp(id: "b8", question: "When did M2 ship?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b8", question: "slow: when did M2 ship?")); _ = m.session.log
             _ = await until { asked(m).count == 2 }
             let between = idle(m)
             let sheetTurns = m.entries("from_sheet").count
