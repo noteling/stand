@@ -13,6 +13,11 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         get { callbacks.lock(); defer { callbacks.unlock() }; return endedCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; endedCallback = newValue }
     }
+    private var withdrawnCallback: (@Sendable () -> Void)?
+    public var onSheetWithdrawn: (@Sendable () -> Void)? {
+        get { callbacks.lock(); defer { callbacks.unlock() }; return withdrawnCallback }
+        set { callbacks.lock(); defer { callbacks.unlock() }; withdrawnCallback = newValue }
+    }
     public var onAsk: (@Sendable (BrainAsk) async -> Bool)? {
         get { callbacks.lock(); defer { callbacks.unlock() }; return askCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; askCallback = newValue }

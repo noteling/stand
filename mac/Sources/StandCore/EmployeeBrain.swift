@@ -19,7 +19,15 @@ public enum MeetingObservation: Sendable {
 public protocol EmployeeBrain: Brain {
     var identity: EmployeeVoiceIdentity? { get }
     var onMeetingEnded: (@Sendable (String) -> Void)? { get set }
+    /// The employee withdrew its meeting sheet (stand#9). Final for the meeting.
+    var onSheetWithdrawn: (@Sendable () -> Void)? { get set }
     func observe(_ observation: MeetingObservation)
+    /// An answer whose request carries what it is for (`"purpose":"sheet"` for the sheet).
+    func answer(_ question: String, purpose: String) async throws -> String
+}
+
+public extension EmployeeBrain {
+    func answer(_ question: String, purpose: String) async throws -> String { try await answer(question) }
 }
 
 /// One correlated employee answer permits one voice turn. Never permits speech on a
@@ -51,6 +59,8 @@ public struct EmployeeSpeechGate {
         authorized = true
         return true
     }
+    /// STUB for fail-first (main's behaviour: the sheet can't be withdrawn).
+    public mutating func withdrawSheet() {}
     public mutating func revoke() { requested = nil; authorized = false }
     public mutating func voiceTurnEnded() { if authorized { revoke() } }
 }

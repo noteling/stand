@@ -26,11 +26,14 @@ enum SyntheticsProbe {
             return
         }
         try await sessionChecks(root: root)
-        try await sheetChecks(root: root)
+        // A sheet failure is reported after the Floor client checks, so one run shows both.
+        var sheetFailure: Error?
+        do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
         if let python = option("--fixture-python") { try await protocolChecks(python: python) }
+        if let sheetFailure { throw sheetFailure }
         if let python = option("--floor-python"), let home = option("--floor-home"), let key = option("--floor-key") {
             if arguments.contains("--expect-refused") {
                 let brain = SyntheticsBrain(command: [python, "-m", "synthetics"], home: home, keyFile: key,
@@ -206,7 +209,8 @@ enum SyntheticsProbe {
         voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete)
         _ = session.log
         try check(played.value == pcm.count, "sheet: a turn from the sheet plays without a look-up")
-        try check(session.log.contains { $0.type == "from_sheet" && $0.detail == "I am Aster, the engineer." }, "sheet: the turn is logged from_sheet")
+        // Logged once its playback has run out (stand#8), not when generation ends.
+        try await wait("from_sheet after playback") { session.log.contains { $0.type == "from_sheet" && $0.detail == "I am Aster, the engineer." } }
         voice.emit(.lookUp(id: "deep", question: "What did you decide yesterday?"))
         voice.emit(.audio(pcm)); _ = session.log
         try check(played.value == pcm.count, "sheet: nothing plays while the look-up is outstanding")
@@ -222,6 +226,7 @@ enum SyntheticsProbe {
         try check(employee.spokenObservations.contains { $0.text == "I work on the Larch release." && !$0.played && $0.cutAt != nil },
                   "sheet: an interrupted sheet turn reaches the employee as spoken, not played, with its cut time")
         try await outstandingChecks(root: root)
+        try await withdrawChecks(root: root)
         print("PASS sheet trial: off by default, unchanged without a sheet, sheet turns only while no look-up is outstanding, logged from_sheet, cut turns passed back as spoken")
     }
 
@@ -269,6 +274,244 @@ enum SyntheticsProbe {
             session.closeAndWait(reason: "fixture finished")
         }
         try check(failed.isEmpty, "sheet: nothing from the sheet while the employee is still answering (failed: \(failed.joined(separator: ", ")))")
+    }
+
+    /// One real StandSession for the withdraw cases (stand#9), on a scratch project folder.
+    private final class SheetMeeting {
+        let session: StandSession, employee: ProbeEmployee, voice = ProbeVoice()
+        let played = Counter(), flushes = Counter()
+        private let scratch: URL
+        init(root: URL, sheetSetting: Bool, sheetText: String? = nil) async throws {
+            let manager = FileManager.default
+            scratch = manager.temporaryDirectory.appendingPathComponent("stand-withdraw-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+            }
+            if sheetSetting { try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json")) }
+            let employee = ProbeEmployee(); employee.sheetText = sheetText
+            self.employee = employee
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            let voice = self.voice
+            session = StandSession(root: scratch, label: "withdraw-check", settings: settings,
+                                   brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                   voiceKey: { "fixture-no-provider-call" })
+            let played = self.played, flushes = self.flushes
+            session.onSpeech = { data in played.add(data.count) }
+            session.onFlush = { flushes.add(1) }
+            try await session.open()
+        }
+        func close() {
+            session.closeAndWait(reason: "fixture finished")
+            try? FileManager.default.removeItem(at: scratch)
+        }
+        var log: [String: Int] { Dictionary(session.log.map { ($0.type, 1) }, uniquingKeysWith: +) }
+        func entries(_ type: String) -> [String] { session.log.filter { $0.type == type }.map { $0.detail ?? "" } }
+        /// One idle voice turn; returns the bytes it played.
+        func idleTurn(_ words: String, bytes: Int = 4800) -> Int {
+            let before = played.value
+            voice.emit(.said(words)); voice.emit(.audio(Data(count: bytes))); voice.emit(.turnComplete)
+            _ = session.log
+            return played.value - before
+        }
+        /// A look-up the employee answers, then its voice turn; returns the bytes it played.
+        func answeredTurn(_ id: String, _ question: String, words: String, bytes: Int = 4800, complete: Bool = true) async throws -> Int {
+            let before = voice.responseCount, bytesBefore = played.value
+            voice.emit(.lookUp(id: id, question: question)); _ = session.log
+            try await SyntheticsProbe.wait("answer to \(id)") { voice.responseCount > before }
+            voice.emit(.said(words)); voice.emit(.audio(Data(count: bytes)))
+            if complete { voice.emit(.turnComplete) }
+            _ = session.log
+            return played.value - bytesBefore
+        }
+    }
+
+    /// stand#9: the employee withdraws its sheet mid-meeting. Final for the meeting; the gate
+    /// holds it (the old words stay in the voice's instructions). Fixtures only.
+    private static func withdrawChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") withdraw \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        let pcm = 4800, long = 240_000 // 0.1 s and 5 s of speech at 24 kHz
+        let withdrawnText = ((try? String(contentsOf: root.appendingPathComponent("prompts/synthetics-sheet-withdrawn.txt"), encoding: .utf8))
+            ?? "(no prompts/synthetics-sheet-withdrawn.txt)").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // The gate itself: no way back to sheet mode; an answered turn still plays.
+        var gate = EmployeeSpeechGate(sheet: true)
+        gate.withdrawSheet()
+        let gateIdle = gate.mayPlay(lookUpOutstanding: false) || gate.fromSheet(lookUpOutstanding: false)
+        gate.request("q"); let gateAnswer = gate.authorize("q") && gate.mayPlay(lookUpOutstanding: false)
+        gate.voiceTurnEnded(); let gateAfter = gate.mayPlay(lookUpOutstanding: false)
+        report("0 gate", !gateIdle && gateAnswer && !gateAfter && !gate.sheet,
+               "idle may play \(gateIdle), answer plays \(gateAnswer), idle after the answer \(gateAfter), sheet \(gate.sheet)")
+
+        // 1. Idle turn after a withdrawal: blocked, not from the sheet.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.employee.withdraw(); _ = m.session.log
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let blocked = m.log["employee_speech_blocked", default: 0], sheetTurns = m.entries("from_sheet").count
+            report("1 idle", bytes == 0 && blocked == 1 && sheetTurns == 0, "played \(bytes), blocked \(blocked), from_sheet \(sheetTurns)")
+            m.close()
+        }
+        // 2. An answer after a withdrawal still plays, once; the idle turn after it blocks.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.employee.withdraw(); _ = m.session.log
+            let answered = try await m.answeredTurn("q2", "What are you working on?", words: "The Larch release.")
+            let idle = m.idleTurn("And the week before.")
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            report("2 answer then idle", answered == pcm && idle == 0 && m.entries("from_sheet").isEmpty,
+                   "answer played \(answered), idle after it \(idle), from_sheet \(m.entries("from_sheet").count)")
+            m.close()
+        }
+        // 3. A sheet turn still being generated: cut at once, passed back unplayed, logged cut off once.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.voice.emit(.said("I work on the Larch release.")); m.voice.emit(.audio(Data(count: long))); _ = m.session.log
+            let flushesBefore = m.flushes.value
+            m.employee.withdraw(); _ = m.session.log
+            let after = m.played.value
+            m.voice.emit(.audio(Data(count: pcm))); m.voice.emit(.turnComplete); _ = m.session.log
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let flushed = m.flushes.value > flushesBefore
+            let unplayed = m.employee.spokenObservations.contains { $0.text == "I work on the Larch release." && !$0.played && $0.cutAt != nil }
+            let entries = m.entries("from_sheet")
+            report("3 cut while generating", flushed && unplayed && m.played.value == after
+                   && entries == ["(cut off) I work on the Larch release."],
+                   "flushed \(flushed), passed back unplayed \(unplayed), later audio \(m.played.value - after), from_sheet \(entries)")
+            m.close()
+        }
+        // 4. Generation over, playback still running (the stand#8 window): cut the same way.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = m.idleTurn("I work on the Larch release.", bytes: long)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let flushesBefore = m.flushes.value
+            m.employee.withdraw(); _ = m.session.log
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let flushed = m.flushes.value > flushesBefore
+            let unplayed = m.employee.spokenObservations.contains { $0.text == "I work on the Larch release." && !$0.played && $0.cutAt != nil }
+            let entries = m.entries("from_sheet")
+            report("4 cut during playback", flushed && unplayed && entries == ["(cut off) I work on the Larch release."],
+                   "flushed \(flushed), passed back unplayed \(unplayed), from_sheet \(entries)")
+            m.close()
+        }
+        // 5. stand#8 alone: the room interrupts in that window, no withdrawal: one cut-off entry.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = m.idleTurn("I work on the Larch release.", bytes: long)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            m.voice.emit(.interrupted); _ = m.session.log
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let entries = m.entries("from_sheet")
+            report("5 #8 interrupted during playback", entries == ["(cut off) I work on the Larch release."], "from_sheet \(entries)")
+            m.close()
+        }
+        // 6. An answered turn playing when the sheet is withdrawn plays on, whole.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            let bytes = try await m.answeredTurn("q6", "What did you ship?", words: "The Larch release.", bytes: 12_000, complete: false)
+            let flushesBefore = m.flushes.value
+            m.employee.withdraw(); _ = m.session.log
+            m.voice.emit(.turnComplete); _ = m.session.log
+            try await wait("answered turn played") { m.employee.spokenObservations.contains { $0.text == "The Larch release." && $0.played } }
+            // Words as they arrive reach the employee as unplayed with no cut time; a cut has one.
+            let cut = m.employee.spokenObservations.contains { !$0.played && $0.cutAt != nil }
+            report("6 answered turn plays on", bytes == 12_000 && m.flushes.value == flushesBefore && !cut,
+                   "played \(bytes), flushed \(m.flushes.value > flushesBefore), any cut \(cut)")
+            m.close()
+        }
+        // 7. A resumed voice after a withdrawal: still no sheet turns.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.employee.withdraw(); _ = m.session.log
+            m.voice.emit(.reconnected("fixture reconnect")); _ = m.session.log
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("7 reconnected", bytes == 0 && m.entries("from_sheet").isEmpty, "played \(bytes)")
+            m.close()
+        }
+        // 8. The voice is told once; the withdrawal is logged.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = m.idleTurn("I am Aster, the engineer.")
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            m.employee.withdraw(); _ = m.session.log
+            let told = m.voice.informs.filter { $0 == withdrawnText }.count
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            report("8 told and logged", told == 1 && logged == ["withdrawn after 1 sheet turn"], "informs \(told), log \(logged)")
+            m.close()
+        }
+        // 9. The sheet request says it is the sheet; ordinary look-ups say nothing.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = try await m.answeredTurn("q9", "What are you working on?", words: "The Larch release.")
+            let purposes = m.employee.questions.map { $0.purpose ?? "-" }
+            report("9 sheet ask marked", purposes == ["sheet", "-"], "purposes \(purposes)")
+            m.close()
+        }
+        // 10. Setting off: a stray withdrawal neither ends the meeting nor lets anything play.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: false)
+            m.employee.withdraw(); _ = m.session.log
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("10 setting off: stays", !m.session.closed && bytes == 0 && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+                   "closed \(m.session.closed), played \(bytes)")
+            let logged = m.entries("synthetics_sheet")
+            report("10 setting off: logged", logged == ["withdrawn: ignored, no sheet in force"], "log \(logged)")
+            m.close()
+        }
+        // 11. Setting on but no sheet (NONE): the same.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true, sheetText: "NONE")
+            m.employee.withdraw(); _ = m.session.log
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("11 no sheet: stays", !m.session.closed && bytes == 0 && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+                   "closed \(m.session.closed), played \(bytes)")
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            report("11 no sheet: logged", logged == ["withdrawn: ignored, no sheet in force"], "log \(logged)")
+            m.close()
+        }
+        // 13. Twice: the second is a no-op apart from its log line.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            m.employee.withdraw(); m.employee.withdraw(); _ = m.session.log
+            let told = m.voice.informs.filter { $0 == withdrawnText }.count
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            report("13 twice: stays", !m.session.closed && m.idleTurn("x") == 0, "closed \(m.session.closed)")
+            report("13 twice: once", told == 1 && logged == ["withdrawn after 0 sheet turns", "withdrawn: ignored, already withdrawn"],
+                   "informs \(told), log \(logged)")
+            m.close()
+        }
+        // 14. Setting off: the voice instructions and the ask are as before (no sheet, no purpose).
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: false)
+            _ = try await m.answeredTurn("q14", "What are you working on?", words: "The Larch release.")
+            let purposes = m.employee.questions.map { $0.purpose ?? "-" }
+            report("14 setting off unchanged", purposes == ["-"] && !m.voice.instructions.contains("# The employee's sheet"), "purposes \(purposes)")
+            m.close()
+        }
+        // 15. Withdrawn while a look-up is outstanding: its answer plays when it comes; idle blocks after.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            let before = m.voice.responseCount
+            m.voice.emit(.lookUp(id: "slow15", question: "slow: what did you decide?")); _ = m.session.log
+            m.employee.withdraw(); _ = m.session.log
+            try await wait("slow answer") { m.voice.responseCount > before }
+            let bytesBefore = m.played.value
+            m.voice.emit(.said("We decided Friday.")); m.voice.emit(.audio(Data(count: pcm))); m.voice.emit(.turnComplete); _ = m.session.log
+            let answered = m.played.value - bytesBefore
+            let idle = m.idleTurn("I am Aster, the engineer.")
+            report("15 outstanding look-up", answered == pcm && idle == 0, "answer played \(answered), idle after \(idle)")
+            m.close()
+        }
+        try check(failed.isEmpty, "withdrawn sheet (failed: \(failed.joined(separator: ", ")))")
     }
 
     private static func floorChecks(python: String, home: String, key: String, expectedMemory: String?) async throws {
@@ -333,6 +576,12 @@ for raw in sys.stdin:
         emit(type="ended")
         break
     if line["type"]!="ask": continue
+    if mode in ("withdraw","withdraw-other","bogus"):
+        emit(type="answer",id=line["id"],rev=line["rev"],text="purpose=%s"%line.get("purpose"))
+        if mode=="bogus": emit(type="bogus")
+        elif line.get("purpose")=="sheet":
+            emit(type="sheet_withdrawn",meeting=first["meeting"] if mode=="withdraw" else "stand-other")
+        continue
     if mode=="crash": raise SystemExit(3)
     if mode=="timeout": continue
     if mode=="stale":
@@ -371,6 +620,30 @@ for raw in sys.stdin:
             let ended = await brain.end()
             try check(ended, "owned fixture process must exit: " + mode)
         }
+        // stand#9: the sheet ask is marked, `sheet_withdrawn` for this meeting is passed on and
+        // ends nothing; for another meeting, or any unknown line, the meeting ends as before.
+        var failed: [String] = []
+        for mode in ["withdraw", "withdraw-other", "bogus"] {
+            let brain = SyntheticsBrain(command: [python, script.path, mode], home: directory.path, keyFile: "fixture-key-path",
+                                         brief: "fixture", startSeconds: 1, answerSeconds: 1)
+            let withdrawn = Counter(), ended = Counter()
+            brain.onSheetWithdrawn = { withdrawn.add(1) }
+            brain.onMeetingEnded = { _ in ended.add(1) }
+            let started = await brain.start()
+            try check(started == nil, "valid startup: " + mode)
+            let first = try? await (mode == "bogus" ? brain.answer("current") : brain.answer("sheet", purpose: "sheet"))
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let second = try? await brain.answer("current")
+            let ok: Bool, detail = "first \(first ?? "-"), second \(second ?? "-"), withdrawn \(withdrawn.value), ended \(ended.value)"
+            switch mode {
+            case "withdraw": ok = first == "purpose=sheet" && second == "purpose=None" && withdrawn.value == 1 && ended.value == 0
+            default: ok = withdrawn.value == 0 && ended.value == 1 && second == nil
+            }
+            print("\(ok ? "PASS" : "FAIL") Floor line \(mode): \(detail)")
+            if !ok { failed.append(mode) }
+            _ = await brain.end()
+        }
+        try check(failed.isEmpty, "Floor sheet lines (failed: \(failed.joined(separator: ", ")))")
         print("PASS Floor client: refused/malformed startup, bool version, stale/old IDs, wrong revision, crash, timeout and pre-registration cancellation")
     }
 
@@ -385,6 +658,7 @@ for raw in sys.stdin:
         var onAsk: (@Sendable (BrainAsk) async -> Bool)?
         var onActivity: (@Sendable (String) -> Void)?
         var onMeetingEnded: (@Sendable (String) -> Void)?
+        var onSheetWithdrawn: (@Sendable () -> Void)?
         let summary = "fixture employee"
         let identity: EmployeeVoiceIdentity? = .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: [])
         private let lock = NSLock()
@@ -392,6 +666,12 @@ for raw in sys.stdin:
         var observationCount: Int { lock.lock(); defer { lock.unlock() }; return observed }
         private var spoken: [(text: String, played: Bool, cutAt: Double?)] = []
         private var inFlight = 0
+        /// What the sheet request is answered with; "I am Aster, the engineer." by default.
+        var sheetText: String?
+        private var asked: [(question: String, purpose: String?)] = []
+        var questions: [(question: String, purpose: String?)] { lock.lock(); defer { lock.unlock() }; return asked }
+        /// The employee withdraws its sheet, as Floor's `sheet_withdrawn` line delivers it.
+        func withdraw() { onSheetWithdrawn?() }
         var spokenObservations: [(text: String, played: Bool, cutAt: Double?)] { lock.lock(); defer { lock.unlock() }; return spoken }
         var answering: Bool { lock.lock(); defer { lock.unlock() }; return inFlight > 0 }
         func observe(_ observation: MeetingObservation) {
@@ -403,7 +683,17 @@ for raw in sys.stdin:
         func giveUp() {}
         private func began() { lock.lock(); defer { lock.unlock() }; inFlight += 1 }
         private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
+        func answer(_ question: String, purpose: String) async throws -> String {
+            lock.lock(); asked.append((question, purpose)); lock.unlock()
+            if purpose == "sheet", let sheetText { return sheetText }
+            return try await reply(question)
+        }
         func answer(_ question: String) async throws -> String {
+            lock.lock(); asked.append((question, nil)); lock.unlock()
+            if question.contains("write a short sheet"), let sheetText { return sheetText }
+            return try await reply(question)
+        }
+        private func reply(_ question: String) async throws -> String {
             began(); defer { ended() }
             // "slow:" questions stand for an employee still working when the room moves on.
             try await Task.sleep(nanoseconds: question.contains("slow:") ? 3_000_000_000 : 50_000_000)
@@ -433,7 +723,9 @@ for raw in sys.stdin:
         func activity(started: Bool) {}
         func instruct(_ text: String) {}
         func nudge(_ text: String) {}
-        func inform(_ text: String) {}
+        private var told: [String] = []
+        var informs: [String] { lock.lock(); defer { lock.unlock() }; return told }
+        func inform(_ text: String) { lock.lock(); defer { lock.unlock() }; told.append(text) }
         func close() {}
     }
 }
