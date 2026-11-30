@@ -401,7 +401,15 @@ public final class GeminiLive: VoiceConnection {
         return task
     }
 
+    /// Waits before the second and third attempt to resume (stand#13).
+    static let resumeWaits: [Double] = [0.5, 1.0]
+
     /// Replaces the connection with a new one that resumes the same conversation.
+    /// The first attempt runs while the old connection still carries audio. If the service
+    /// refuses it for a reason `explain` doesn't recognise (it has refused a resume while the
+    /// old socket was open: "already connected to an existing client"), the old connection
+    /// is retired and cancelled and the same handle is tried again, up to three attempts in
+    /// all. The room is not heard from the cancel until a new connection is accepted.
     private func resume(because why: String) {
         let handle = lock.withLock { () -> String? in
             guard !resuming, !closed, let handle = resumeHandle else { return nil }
@@ -410,28 +418,62 @@ public final class GeminiLive: VoiceConnection {
         }
         guard let handle else { return }
         Task {
-            do {
-                let fresh = try await open(resuming: handle)
-                let (old, midUtterance) = lock.withLock { () -> (LiveSocket?, Bool) in
-                    let old = current
-                    if let old { retired.insert(ObjectIdentifier(old)) }
-                    current = fresh
-                    resuming = false
-                    return (old, someoneSpeaking)
+            var attempt = 0
+            var oldCancelledAt: Date?
+            while true {
+                attempt += 1
+                do {
+                    let fresh = try await open(resuming: handle)
+                    let swapped = lock.withLock { () -> (old: LiveSocket?, midUtterance: Bool)? in
+                        resuming = false
+                        if closed { return nil }
+                        let old = current
+                        if let old { retired.insert(ObjectIdentifier(old)) }
+                        current = fresh
+                        return (old, someoneSpeaking)
+                    }
+                    guard let swapped else { fresh.cancel(with: .normalClosure, reason: nil); return }
+                    // Someone is in the middle of speaking: the new connection has to be told, or
+                    // it takes the rest of what they say for nothing.
+                    if swapped.midUtterance { send(["realtimeInput": ["activityStart": [String: Any]()]], on: fresh) }
+                    swapped.old?.cancel(with: .goingAway, reason: nil)
+                    var detail = why
+                    if attempt > 1 {
+                        detail += "; attempt \(attempt)"
+                        if let oldCancelledAt { detail += String(format: ", %.1f s without a connection", Date().timeIntervalSince(oldCancelledAt)) }
+                    }
+                    onEvent(.reconnected(detail))
+                    return
+                } catch {
+                    let reason = String(describing: error)
+                    onEvent(.resumeRefused(attempt: attempt, reason: reason))
+                    let recognised = reason == Self.outOfCredit || reason == Self.keyRefused
+                    let waits = Self.resumeWaits
+                    if recognised || attempt > waits.count {
+                        let alreadyClosed = lock.withLock { () -> Bool in
+                            resuming = false
+                            let was = closed
+                            closed = true
+                            return was
+                        }
+                        if !alreadyClosed { onEvent(.closed("the connection could not be resumed after \(why): \(error)")) }
+                        return
+                    }
+                    // The old connection may be what the service objects to: retire it first.
+                    let old = lock.withLock { () -> LiveSocket? in
+                        guard let old = current else { return nil }
+                        retired.insert(ObjectIdentifier(old))
+                        current = nil
+                        return old
+                    }
+                    if let old { old.cancel(with: .goingAway, reason: nil); oldCancelledAt = Date() }
+                    try? await Task.sleep(nanoseconds: UInt64(waits[attempt - 1] * 1_000_000_000))
+                    let stop = lock.withLock { () -> Bool in
+                        if closed { resuming = false; return true }
+                        return false
+                    }
+                    if stop { return }
                 }
-                // Someone is in the middle of speaking: the new connection has to be told, or
-                // it takes the rest of what they say for nothing.
-                if midUtterance { send(["realtimeInput": ["activityStart": [String: Any]()]], on: fresh) }
-                old?.cancel(with: .goingAway, reason: nil)
-                onEvent(.reconnected(why))
-            } catch {
-                let alreadyClosed = lock.withLock { () -> Bool in
-                    resuming = false
-                    let was = closed
-                    closed = true
-                    return was
-                }
-                if !alreadyClosed { onEvent(.closed("the connection could not be resumed after \(why): \(error)")) }
             }
         }
     }
@@ -495,7 +537,10 @@ public final class GeminiLive: VoiceConnection {
            update["resumable"] as? Bool == true, let handle = update["newHandle"] as? String, !handle.isEmpty {
             lock.withLock { resumeHandle = handle }
         }
-        if message["goAway"] != nil { resume(because: "the server announced it would disconnect") }
+        if let goAway = message["goAway"] {
+            let timeLeft = (goAway as? [String: Any])?["timeLeft"] as? String
+            resume(because: "the server announced it would disconnect" + (timeLeft.map { " (time left \($0))" } ?? ""))
+        }
         if let usage = message["usageMetadata"] as? [String: Any] {
             // Counts come by kind of content where the service gives them, and as one number where it does not.
             func count(_ key: String, _ modality: String) -> Int {
