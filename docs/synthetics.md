@@ -61,9 +61,26 @@ one that starts with NONE or NOT FOUND, is dropped. With a sheet, the guarantee 
 way: a voice turn may also play while no look-up is outstanding, that is, while the employee is not
 answering anything. The code does not check what such a turn says or when it is said; only the voice
 instructions (`prompts/synthetics-voice-sheet.md`) keep it to the sheet and send commitments,
-agreements and opinions through `look_it_up`. Every such turn is logged `from_sheet` (cut-off turns
-too) and passed to the employee as spoken, so off-sheet lines can be counted. The sheet is written once
-before the meeting and can't be withdrawn or replaced during it.
+agreements and opinions through `look_it_up`. Every such turn is logged `from_sheet` once its playback
+has run out, or as `from_sheet (cut off)` with the words generated so far when it is cut, and passed to
+the employee as spoken, so off-sheet lines can be counted. The sheet is written once before the meeting
+and can't be replaced during it.
+
+The sheet request carries `"purpose":"sheet"` on its `ask` line (Floor ignores keys it doesn't know).
+After such a request the employee may withdraw its sheet with one Floor line,
+`{"v":1,"type":"sheet_withdrawn","meeting":ID}`. The withdrawal is final for the meeting: from then on
+the default guarantee above holds again, so no turn plays without a matching current response. A sheet
+turn the room is hearing at that moment is cut at once, as hush cuts it, and passed to the employee as
+spoken with its cut time; a turn a response permitted plays on. The voice is told once
+(`prompts/synthetics-sheet-withdrawn.txt`) and the run logs `synthetics_sheet` `withdrawn after N sheet
+turns`. The old sheet stays in the voice's instructions, because a resumed connection keeps its setup:
+the gate, not the voice, keeps the sheet's words from being played unasked, and a turn a response
+permitted could still echo them. A `sheet_withdrawn` that comes while the sheet request is still
+unanswered, or in the same read as its answer, is held: the answer then installs no sheet, the voice
+never gets it, and the run logs `withdrawn before the sheet was in force`. A `sheet_withdrawn` never
+ends the meeting: a duplicate, one with no sheet in force (setting off, NONE, no sheet in time), and
+one naming another meeting or none are each logged as ignored and change nothing else. Floor does not send the line yet; until
+its side ships (Codex owns it, after #130) this path is dormant.
 
 The voice may deliver the employee's response naturally, without adding claims or promises. The
 playback gate checks provenance and lifecycle; it cannot prove semantic fidelity inside a permitted

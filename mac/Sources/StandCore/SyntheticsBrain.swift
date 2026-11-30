@@ -13,6 +13,11 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         get { callbacks.lock(); defer { callbacks.unlock() }; return endedCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; endedCallback = newValue }
     }
+    private var withdrawnCallback: (@Sendable (Bool) -> Void)?
+    public var onSheetWithdrawn: (@Sendable (Bool) -> Void)? {
+        get { callbacks.lock(); defer { callbacks.unlock() }; return withdrawnCallback }
+        set { callbacks.lock(); defer { callbacks.unlock() }; withdrawnCallback = newValue }
+    }
     public var onAsk: (@Sendable (BrainAsk) async -> Bool)? {
         get { callbacks.lock(); defer { callbacks.unlock() }; return askCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; askCallback = newValue }
@@ -116,7 +121,12 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         } catch { fail("Could not start the configured employee meeting command.") }
     }
 
-    public func answer(_ question: String) async throws -> String {
+    public func answer(_ question: String) async throws -> String { try await ask(question, purpose: nil) }
+
+    /// The same request, marked with what it is for. Floor ignores keys it doesn't know.
+    public func answer(_ question: String, purpose: String) async throws -> String { try await ask(question, purpose: purpose) }
+
+    private func ask(_ question: String, purpose: String?) async throws -> String {
         let id = UUID().uuidString.lowercased(), cancellation = Cancellation()
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { done in
@@ -129,7 +139,9 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                         done.resume(throwing: StandError("The employee is already considering a response.")); return
                     }
                     self.pending = (id, self.sequence, done)
-                    self.send(["type": "ask", "id": id, "rev": self.sequence, "question": question])
+                    var line: [String: Any] = ["type": "ask", "id": id, "rev": self.sequence, "question": question]
+                    if let purpose { line["purpose"] = purpose }
+                    self.send(line)
                     self.queue.asyncAfter(deadline: .now() + self.answerSeconds) { [weak self] in
                         guard let self, self.pending?.id == id else { return }
                         self.cancel("The employee response timed out.")
@@ -220,6 +232,10 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
             case "stale", "cancelled":
                 guard let request = pending, line["id"] as? String == request.id else { continue }
                 pending = nil; request.done.resume(throwing: StandError("The meeting changed; ask the employee again."))
+            case "sheet_withdrawn":
+                // stand#9: final for the meeting; Stand decides what it means (nothing without a
+                // sheet). Never ends the meeting, not even when it names another meeting or none.
+                onSheetWithdrawn?(line["meeting"] as? String == meeting)
             case "ended": fail("The employee meeting ended.")
             case "error": fail("Employee meeting refused: \(line["message"] as? String ?? "unknown error")")
             default: fail("The employee sent an unsupported protocol line.")

@@ -19,7 +19,16 @@ public enum MeetingObservation: Sendable {
 public protocol EmployeeBrain: Brain {
     var identity: EmployeeVoiceIdentity? { get }
     var onMeetingEnded: (@Sendable (String) -> Void)? { get set }
+    /// The employee withdrew its meeting sheet (stand#9). Final for the meeting. The flag says
+    /// whether the line named this meeting; one that doesn't is a no-op Stand only logs.
+    var onSheetWithdrawn: (@Sendable (_ forThisMeeting: Bool) -> Void)? { get set }
     func observe(_ observation: MeetingObservation)
+    /// An answer whose request carries what it is for (`"purpose":"sheet"` for the sheet).
+    func answer(_ question: String, purpose: String) async throws -> String
+}
+
+public extension EmployeeBrain {
+    func answer(_ question: String, purpose: String) async throws -> String { try await answer(question) }
 }
 
 /// One correlated employee answer permits one voice turn. Never permits speech on a
@@ -35,8 +44,9 @@ public protocol EmployeeBrain: Brain {
 public struct EmployeeSpeechGate {
     private var requested: String?
     private var authorized = false
-    /// True only when the employee supplied a sheet and the setting is on.
-    public let sheet: Bool
+    /// True only when the employee supplied a sheet and the setting is on, until the
+    /// employee withdraws it (stand#9); there is no way back on for the meeting.
+    public private(set) var sheet: Bool
     public init(sheet: Bool = false) { self.sheet = sheet }
     public func mayPlay(lookUpOutstanding: Bool) -> Bool {
         authorized || fromSheet(lookUpOutstanding: lookUpOutstanding)
@@ -51,6 +61,8 @@ public struct EmployeeSpeechGate {
         authorized = true
         return true
     }
+    /// The sheet is withdrawn: from now on only a correlated answer permits a turn.
+    public mutating func withdrawSheet() { sheet = false }
     public mutating func revoke() { requested = nil; authorized = false }
     public mutating func voiceTurnEnded() { if authorized { revoke() } }
 }
