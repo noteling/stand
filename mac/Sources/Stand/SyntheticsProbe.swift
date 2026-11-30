@@ -138,6 +138,36 @@ enum SyntheticsProbe {
             try check(ok, "R8: a look-up outstanding across a resume is logged and gets no tool response")
         }
 
+        // R8n (stand#13): the same look-up across a resume without an employee brain. The answer
+        // is lost by design here too: no "still looking" and no answer goes to the resumed
+        // conversation, and both ends are logged.
+        do {
+            var plainSettings = settings
+            plainSettings.lookUpPatience = 0.3 // the resume comes first; the slow notice is due after it
+            let plainVoice = ProbeVoice(), plainBrain = ProbePlainBrain()
+            let plain = StandSession(root: scratch, label: "r8-plain-check", settings: plainSettings,
+                                     brainFactory: { plainBrain }, voiceFactory: { callback in plainVoice.callback = callback; return plainVoice },
+                                     voiceKey: { "fixture-no-provider-call" })
+            try await plain.open()
+            defer { plain.closeAndWait(reason: "fixture finished") }
+            try check(!plainVoice.employeeResponses, "R8n runs in non-employee mode")
+            plainVoice.emit(.lookUp(id: "r8n", question: "slow: when did M2 ship?"))
+            plainVoice.emit(.reconnected("fixture goAway"))
+            var waited = 0
+            while waited < 600, !plain.log.contains(where: { $0.type == "lookup_answer_after_resume" }) {
+                try await Task.sleep(nanoseconds: 10_000_000); waited += 1
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let log = plain.log
+            let lost = log.filter { $0.type == "lookup_lost_on_resume" }.map { $0.detail ?? "" }
+            let after = log.filter { $0.type == "lookup_answer_after_resume" }.map { $0.detail ?? "" }
+            let slow = log.filter { $0.type == "lookup_slow" }.count
+            let sent = plainVoice.respondedIds.filter { $0 == "r8n" }.count
+            let ok = lost == ["slow: when did M2 ship?"] && after.count == 1 && !after[0].contains("Aster") && after[0].contains("characters") && sent == 0 && slow == 0
+            print("\(ok ? "PASS" : "FAIL") resume R8n non-employee look-up across a resume: tool responses to r8n \(sent), slow notices \(slow), lost \(lost), answer after resume \(after)")
+            try check(ok, "R8n: without an employee, a look-up across a resume is logged and gets no tool response")
+        }
+
         // The same maintained session remains unrestricted when it has no employee brain.
         let ordinaryVoice = ProbeVoice(), ordinaryPlayed = Counter()
         let ordinary = StandSession(root: scratch, label: "ordinary-check", settings: settings,
@@ -1308,6 +1338,20 @@ for raw in sys.stdin:
             lock.lock(); let call = index.map { handlers[$0] } ?? handlers.last; lock.unlock(); call?.audio(pcm)
         }
         func end(_ problem: String? = nil) { lock.lock(); let call = handlers.last; lock.unlock(); call?.end(problem) }
+    }
+
+    /// A brain that is not an employee: Stand's own look-up path (non-employee mode).
+    private final class ProbePlainBrain: Brain {
+        var onAsk: (@Sendable (BrainAsk) async -> Bool)?
+        var onActivity: (@Sendable (String) -> Void)?
+        let summary = "fixture plain brain"
+        func start() async -> String? { nil }
+        func stop() {}
+        func giveUp() {}
+        func answer(_ question: String) async throws -> String {
+            try await Task.sleep(nanoseconds: question.contains("slow:") ? 1_000_000_000 : 50_000_000)
+            return "I am Aster, the engineer."
+        }
     }
 
     private final class ProbeVoice: VoiceConnection {
