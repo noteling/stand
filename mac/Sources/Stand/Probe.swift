@@ -924,6 +924,8 @@ final class ProbeSession {
             live.respond(lookUp: id, answer: "NOT FOUND. The probe has no brain.")
         case .reconnected(let why):
             stamp("reconnected: \(why)")
+        case .resumeRefused(let attempt, let reason):
+            stamp("resume attempt \(attempt) refused: \(reason)")
         case .usage(let promptText, let promptAudio, let responseAudio, _, let thoughts):
             stamp("the service counted \(promptText) text and \(promptAudio) audio tokens given, \(responseAudio) audio tokens produced, \(thoughts) of thinking")
         case .closed(let reason):

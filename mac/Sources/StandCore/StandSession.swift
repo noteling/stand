@@ -1967,6 +1967,8 @@ public final class StandSession {
             // Whatever the model was in the middle of saying is gone with the old connection.
             saidThisTurn = false
             if held?.opening == true { held = nil }
+        case .resumeRefused(let attempt, let reason):
+            record("resume_refused", detail: "attempt \(attempt): \(reason)")
         case .closed(let reason):
             finish(GeminiLive.explain(reason) ?? "the voice model ended the session: \(reason)")
         }

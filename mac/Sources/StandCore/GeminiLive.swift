@@ -30,6 +30,8 @@ public enum LiveEvent: Sendable {
     case scrollPage(id: String, direction: String)
     /// The connection was replaced by a new one that carries the same conversation.
     case reconnected(String)
+    /// One attempt to resume was refused (stand#13): which attempt, and the service's reason, verbatim.
+    case resumeRefused(attempt: Int, reason: String)
     /// What the service says it counted: tokens it was given (text and audio), tokens it
     /// produced, and tokens of thinking.
     case usage(promptText: Int, promptAudio: Int, responseAudio: Int, responseText: Int, thoughts: Int)

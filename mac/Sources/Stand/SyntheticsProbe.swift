@@ -31,6 +31,8 @@ enum SyntheticsProbe {
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        // stand#13: resuming after a goAway or a drop, against a scripted server.
+        if !(await ResumeProbe.checks()) && sheetFailure == nil { sheetFailure = StandError("Synthetics check failed: resume (see FAIL lines)") }
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
