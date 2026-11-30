@@ -731,7 +731,8 @@ enum SyntheticsProbe {
             let (s, voice, scratch) = try await session(employee: employee, settingsJSON: "{\"syntheticsLanguage\": \"en-US\"}")
             let note = s.log.first { $0.type == "synthetics_language" }?.detail ?? "none"
             report("5 employee, setting on", voice.hearing == Hearing(languageCodes: ["en-US"], vocabulary: ["Aster", "A"])
-                   && voice.instructions.contains("The meeting is in English.") && note == "en-US (English); listening for: Aster, A",
+                   && voice.instructions.contains("The meeting is in English.") && voice.instructions.contains("something like Aster or A is")
+                   && note == "en-US (English); listening for: Aster, A",
                    "hearing \(String(describing: voice.hearing)), logged \(note)")
             s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch)
         }
