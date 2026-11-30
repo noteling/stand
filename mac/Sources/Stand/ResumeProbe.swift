@@ -199,6 +199,19 @@ enum ResumeProbe {
                 report("R5 first try accepted, as today", ok, describe(server, events))
                 live.close()
             }
+            // R5b: a second goAway later in the same meeting resumes again, with the newer handle.
+            do {
+                let (live, server, events) = try await connected([.accept, .accept])
+                server.all[0].deliver(["goAway": ["timeLeft": "10s"]])
+                try await settle(0.3)
+                if server.all.count > 1 { server.all[1].deliver(["sessionResumptionUpdate": ["resumable": true, "newHandle": "h2"]]) }
+                try await settle(0.1)
+                if server.all.count > 1 { server.all[1].deliver(["goAway": ["timeLeft": "10s"]]) }
+                try await settle(0.3)
+                let ok = events.reconnected.count == 2 && events.closed.isEmpty && server.all.count == 3 && handles(server) == ["h1", "h2"]
+                report("R5b second goAway resumes again", ok, describe(server, events))
+                live.close()
+            }
             // R6: mid-utterance: the accepted connection is told someone is speaking.
             do {
                 let (live, server, events) = try await connected([.refuseWhileOldOpen(alreadyConnected), .refuseWhileOldOpen(alreadyConnected), .refuseWhileOldOpen(alreadyConnected)])
