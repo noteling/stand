@@ -4,8 +4,9 @@ import Foundation
 public enum LiveEvent: Sendable {
     /// Stand's speech: mono 16-bit little-endian PCM at 24 kHz.
     case audio(Data)
-    /// A fragment of what the room said, as the model transcribed it.
-    case heard(String)
+    /// A fragment of what the room said, as the model transcribed it, with the BCP-47 code of
+    /// the language the service says it heard, when it says one.
+    case heard(String, language: String? = nil)
     /// A fragment of what Stand said.
     case said(String)
     /// The model cut its own speech short because someone spoke. Drop anything not yet played.
@@ -43,7 +44,8 @@ public enum LiveEvent: Sendable {
 public protocol VoiceConnection: AnyObject {
     func connect(apiKey: String, instructions: String, model: String, voice: String,
                  lookUp: String?, quiet: String?, askHuman: String?, showPage: String?, scrollPage: String?,
-                 floor: Bool, marksActivity: Bool, context: (limit: Int, keep: Int)?, employeeResponses: Bool) async throws
+                 floor: Bool, marksActivity: Bool, context: (limit: Int, keep: Int)?, employeeResponses: Bool,
+                 hearing: Hearing?) async throws
     func sendMicrophone(_ pcm: Data)
     func activity(started: Bool)
     func instruct(_ text: String)
@@ -58,6 +60,35 @@ public protocol VoiceConnection: AnyObject {
 
 public extension VoiceConnection {
     func respond(lookUp id: String, answer: String) { respond(lookUp: id, answer: answer, quietly: false) }
+}
+
+/// What the room's speech is transcribed as (Synthetics mode with `syntheticsLanguage`, stand#6 rerun):
+/// the meeting's language as a hint, and words to bias the transcription toward. Without one the
+/// session asks for transcription with no options at all, as before.
+public struct Hearing: Equatable, Sendable {
+    public let languageCodes: [String]
+    public let vocabulary: [String]
+    public init(languageCodes: [String], vocabulary: [String]) {
+        self.languageCodes = languageCodes; self.vocabulary = vocabulary
+    }
+    /// For a meeting in `language` with this employee: its name and aliases, each once, blanks left out.
+    public init(language: String, identity: EmployeeVoiceIdentity) {
+        var words: [String] = []
+        for word in [identity.name] + identity.aliases {
+            let word = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !word.isEmpty, !words.contains(word) { words.append(word) }
+        }
+        self.init(languageCodes: [language], vocabulary: words)
+    }
+    /// A BCP-47 code as a setting may give it: "en", "en-US", "zh-Hant-TW". Anything else is no language.
+    public static func isLanguageCode(_ code: String) -> Bool {
+        code.range(of: #"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$"#, options: .regularExpression) != nil
+    }
+    /// The language's English name, for the voice's instructions: "en-US" is "English". Unknown: the code.
+    public static func languageName(_ code: String) -> String {
+        let language = String(code.split(separator: "-").first ?? Substring(code))
+        return Locale(identifier: "en").localizedString(forLanguageCode: language) ?? code
+    }
 }
 
 public final class GeminiLive: VoiceConnection {
@@ -122,7 +153,7 @@ public final class GeminiLive: VoiceConnection {
     public func connect(apiKey: String, instructions: String, model: String = "gemini-3.8-live", voice: String = Voices.usual,
                         lookUp: String? = nil, quiet: String? = nil, askHuman: String? = nil, showPage: String? = nil, scrollPage: String? = nil, floor: Bool = true,
                         marksActivity: Bool = false, context: (limit: Int, keep: Int)? = nil,
-                        employeeResponses: Bool = false) async throws {
+                        employeeResponses: Bool = false, hearing: Hearing? = nil) async throws {
         var components = URLComponents(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
         components.queryItems = [URLQueryItem(name: "key", value: apiKey)]
         url = components.url!
@@ -189,14 +220,24 @@ public final class GeminiLive: VoiceConnection {
                 ],
             ])
         }
-        setup = [
+        setup = Self.setupMessage(model: model, voice: voice, instructions: instructions, tools: tools,
+                                  marksActivity: marksActivity, context: context, hearing: hearing)
+        let task = try await open(resuming: nil)
+        lock.withLock { current = task }
+    }
+
+    /// The session's first message. Built here, apart from the connection, so `--probe synthetics`
+    /// can check its bytes with and without a `Hearing`.
+    public static func setupMessage(model: String, voice: String, instructions: String, tools: [[String: Any]],
+                                    marksActivity: Bool, context: (limit: Int, keep: Int)?, hearing: Hearing?) -> [String: Any] {
+        var setup: [String: Any] = [
             "model": "models/\(model)",
             "generationConfig": [
                 "responseModalities": ["AUDIO"],
                 "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]],
             ],
             "systemInstruction": ["parts": [["text": instructions]], "role": "user"],
-            "inputAudioTranscription": [String: Any](),
+            "inputAudioTranscription": transcription(hearing),
             "outputAudioTranscription": [String: Any](),
             // Without compression an audio session ends after 15 minutes.
             "contextWindowCompression": context.map { ["triggerTokens": String($0.limit), "slidingWindow": ["targetTokens": String($0.keep)]] }
@@ -205,8 +246,22 @@ public final class GeminiLive: VoiceConnection {
         // A session with no tools at all (a sample of a voice) sends none, not an empty list.
         if !tools.isEmpty { setup["tools"] = [["functionDeclarations": tools]] }
         if marksActivity { setup["realtimeInputConfig"] = ["automaticActivityDetection": ["disabled": true]] }
-        let task = try await open(resuming: nil)
-        lock.withLock { current = task }
+        return setup
+    }
+
+    /// The input transcription's options. No `Hearing`: none, `{}`, as before.
+    static func transcription(_ hearing: Hearing?) -> [String: Any] {
+        guard let hearing else { return [String: Any]() }
+        var options: [String: Any] = ["languageCodes": hearing.languageCodes]
+        if !hearing.vocabulary.isEmpty { options["customVocabulary"] = hearing.vocabulary }
+        return options
+    }
+
+    /// A fragment of the room's speech from a `serverContent` message, with its language when given.
+    public static func heard(_ content: [String: Any]) -> LiveEvent? {
+        guard let transcription = content["inputTranscription"] as? [String: Any],
+              let text = transcription["text"] as? String, !text.isEmpty else { return nil }
+        return .heard(text, language: (transcription["languageCode"] as? String).flatMap { $0.isEmpty ? nil : $0 })
     }
 
     /// Microphone audio: mono 16-bit little-endian PCM at 16 kHz.
@@ -420,7 +475,7 @@ public final class GeminiLive: VoiceConnection {
                     onEvent(.audio(audio))
                 }
             }
-            if let text = (content["inputTranscription"] as? [String: Any])?["text"] as? String, !text.isEmpty { onEvent(.heard(text)) }
+            if let heard = Self.heard(content) { onEvent(heard) }
             if let text = (content["outputTranscription"] as? [String: Any])?["text"] as? String, !text.isEmpty { onEvent(.said(text)) }
             if content["interrupted"] as? Bool == true { onEvent(.interrupted) }
             if content["turnComplete"] as? Bool == true { onEvent(.turnComplete) }

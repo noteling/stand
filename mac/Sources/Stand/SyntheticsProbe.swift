@@ -29,6 +29,7 @@ enum SyntheticsProbe {
         // A sheet failure is reported after the Floor client checks, so one run shows both.
         var sheetFailure: Error?
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
+        do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
@@ -627,6 +628,135 @@ enum SyntheticsProbe {
         try check(failed.isEmpty, "withdrawn sheet (failed: \(failed.joined(separator: ", ")))")
     }
 
+    /// Fragments as the room's words came in the stand#6 rerun, and some awkward bytes.
+    static let roomWords = ["Hasta, ¿cuándo duerme usted?", " M2 slipped", "I'm too slipped ", "Aster,  when did M2 ship?",
+                            "e\u{301} \"quoted\" back\\slash", "\u{1F600} tab\there"]
+
+    /// stand#6 rerun: the meeting's language (`syntheticsLanguage`, off by default) and the room's words.
+    private static func hearingChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") hearing \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        // 1. The setting: off by default, read when it is a language code, ignored otherwise.
+        func load(_ json: String?) throws -> String {
+            let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("stand-language-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if let json { try Data(json.utf8).write(to: dir.appendingPathComponent("brain.json")) }
+            return BrainSettings.load(root: dir).syntheticsLanguage
+        }
+        let settingValues = try [load(nil), load("{\"connectionMode\": \"synthetics\"}"), load("{\"syntheticsLanguage\": \"en-US\"}"),
+                                 load("{\"syntheticsLanguage\": \"es\"}"), load("{\"syntheticsLanguage\": \"English please\"}"),
+                                 load("{\"syntheticsLanguage\": 3}")]
+        report("1 setting", settingValues == ["", "", "en-US", "es", "", ""], "read \(settingValues)")
+
+        // 2. The setup message: without a Hearing exactly as before; with one, only the input transcription differs.
+        func json(_ object: Any) -> String {
+            String(decoding: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        }
+        let tools: [[String: Any]] = [["name": "look_it_up", "description": "fixture", "behavior": "BLOCKING"]]
+        let hearing = Hearing(languageCodes: ["en-US"], vocabulary: ["Aster", "A"])
+        let plain = GeminiLive.setupMessage(model: "gemini-3.8-live", voice: "Puck", instructions: "fixture", tools: tools,
+                                            marksActivity: true, context: (limit: 30_000, keep: 20_000), hearing: nil)
+        let heard = GeminiLive.setupMessage(model: "gemini-3.8-live", voice: "Puck", instructions: "fixture", tools: tools,
+                                            marksActivity: true, context: (limit: 30_000, keep: 20_000), hearing: hearing)
+        var plainRest = plain, heardRest = heard
+        plainRest["inputAudioTranscription"] = nil; heardRest["inputAudioTranscription"] = nil
+        let plainTranscription = json(plain["inputAudioTranscription"] ?? "missing")
+        let heardTranscription = json(heard["inputAudioTranscription"] ?? "missing")
+        report("2a setup without a language", plainTranscription == "{}" && Set(plain.keys) == ["model", "generationConfig", "systemInstruction",
+               "inputAudioTranscription", "outputAudioTranscription", "contextWindowCompression", "tools", "realtimeInputConfig"],
+               "inputAudioTranscription \(plainTranscription)")
+        report("2b setup with a language", heardTranscription == #"{"customVocabulary":["Aster","A"],"languageCodes":["en-US"]}"#
+               && json(plainRest) == json(heardRest), "inputAudioTranscription \(heardTranscription), rest equal \(json(plainRest) == json(heardRest))")
+        let noWords = json(GeminiLive.setupMessage(model: "m", voice: "Puck", instructions: "x", tools: [], marksActivity: false, context: nil,
+                                                   hearing: Hearing(languageCodes: ["en-US"], vocabulary: []))["inputAudioTranscription"] ?? "missing")
+        report("2c setup with a language and no words", noWords == #"{"languageCodes":["en-US"]}"#, "inputAudioTranscription \(noWords)")
+
+        // 3. Instructions: unchanged without a language; with one, the language line after the voice's own.
+        let identity = EmployeeVoiceIdentity(name: "Aster", persona: "You are Aster, an engineer.", aliases: ["A"])
+        let without = try Project.instructions(root: root, talk: "", identity: identity)
+        let with = try Project.instructions(root: root, talk: "", identity: identity, language: "English")
+        let withSheet = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English")
+        let line = "The meeting is in English."
+        report("3 instructions", !without.contains("The meeting is in") && with.hasPrefix(without) && with.contains(line)
+               && with.contains("write every `look_it_up` question in English") && with.contains("Aster or A")
+               && withSheet.hasPrefix(with) && withSheet.contains("Aster works on Larch."),
+               "without has no line \(!without.contains("The meeting is in")), with adds it \(with.hasPrefix(without) && with.contains(line)), sheet after \(withSheet.hasPrefix(with))")
+        let ordinary = try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true, language: "English")
+        report("3b ordinary instructions ignore a language", ordinary == (try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true)),
+               "equal \(ordinary == (try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true)))")
+
+        // 4-6. Real sessions: employee mode with and without the setting, and ordinary Stand with it.
+        func session(employee: ProbeEmployee?, settingsJSON: String?) async throws -> (StandSession, ProbeVoice, URL) {
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("stand-hearing-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+            }
+            if let settingsJSON { try Data(settingsJSON.utf8).write(to: scratch.appendingPathComponent("brain.json")) }
+            let voice = ProbeVoice()
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            let session = StandSession(root: scratch, label: "hearing-check", settings: settings,
+                                       brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                       voiceKey: { "fixture-no-provider-call" })
+            try await session.open()
+            return (session, voice, scratch)
+        }
+        do {
+            let employee = ProbeEmployee()
+            let (s, voice, scratch) = try await session(employee: employee, settingsJSON: nil)
+            report("4 employee, setting off", voice.hearing == nil && !voice.instructions.contains("The meeting is in")
+                   && !s.log.contains { $0.type == "synthetics_language" },
+                   "hearing \(String(describing: voice.hearing)), language line \(voice.instructions.contains("The meeting is in"))")
+            // 6. Each heard fragment's language is logged; the words go to the employee byte for byte (D).
+            for (index, text) in Self.roomWords.enumerated() { voice.emit(.heard(text, language: index == 0 ? "es" : (index == 1 ? nil : "en"))) }
+            _ = s.log
+            try await wait("heard fragments") { employee.heard.count >= Self.roomWords.count }
+            let logged = s.log.filter { $0.type == "heard_language" }.map { $0.detail ?? "" }
+            let expected = Self.roomWords.enumerated().compactMap { index, text in index == 1 ? nil : (index == 0 ? "es" : "en") + ": " + text }
+            report("6 heard language logged", logged == expected, "\(logged.count) lines, equal \(logged == expected)")
+            report("6b heard text to the employee byte for byte", employee.heard.map { Array($0.utf8) } == Self.roomWords.map { Array($0.utf8) },
+                   "\(employee.heard.count) fragments")
+            s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch)
+        }
+        do {
+            let employee = ProbeEmployee(); employee.aliases = ["A", "Aster", " "]
+            let (s, voice, scratch) = try await session(employee: employee, settingsJSON: "{\"syntheticsLanguage\": \"en-US\"}")
+            let note = s.log.first { $0.type == "synthetics_language" }?.detail ?? "none"
+            report("5 employee, setting on", voice.hearing == Hearing(languageCodes: ["en-US"], vocabulary: ["Aster", "A"])
+                   && voice.instructions.contains("The meeting is in English.") && voice.instructions.contains("something like Aster or A is")
+                   && note == "en-US (English); listening for: Aster, A",
+                   "hearing \(String(describing: voice.hearing)), logged \(note)")
+            s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch)
+        }
+        do {
+            let (s, voice, scratch) = try await session(employee: nil, settingsJSON: "{\"syntheticsLanguage\": \"en-US\"}")
+            voice.emit(.heard("M2 slipped", language: "en")); _ = s.log
+            report("5b ordinary Stand, setting on", voice.hearing == nil && !voice.instructions.contains("The meeting is in")
+                   && !s.log.contains { $0.type == "heard_language" || $0.type == "synthetics_language" },
+                   "hearing \(String(describing: voice.hearing)), language line \(voice.instructions.contains("The meeting is in"))")
+            s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch)
+        }
+        // 8. The service's message: the fragment's languageCode is kept.
+        let parsed = [GeminiLive.heard(["inputTranscription": ["text": "M2 slipped", "languageCode": "en-US"]]),
+                      GeminiLive.heard(["inputTranscription": ["text": "M2 slipped"]]),
+                      GeminiLive.heard(["inputTranscription": ["text": "", "languageCode": "en"]]),
+                      GeminiLive.heard(["inputTranscription": ["text": "M2 slipped", "languageCode": ""]])]
+        let described = parsed.map { event -> String in
+            if case .heard(let text, let language)? = event { return "\(text)|\(language ?? "-")" }
+            return "nil"
+        }
+        report("8 languageCode read from the service", described == ["M2 slipped|en-US", "M2 slipped|-", "nil", "M2 slipped|-"], "\(described)")
+        try check(failed.isEmpty, "hearing (failed: \(failed.joined(separator: ", ")))")
+    }
+
     private static func floorChecks(python: String, home: String, key: String, expectedMemory: String?) async throws {
         let brain = SyntheticsBrain(command: [python, "-m", "synthetics"], home: home, keyFile: key,
                                      brief: "Introduce yourself and discuss the team.")
@@ -672,6 +802,7 @@ mode=sys.argv[1]
 def emit(**item):
     print(json.dumps(dict(v=1,**item)),flush=True)
 first=json.loads(sys.stdin.readline())
+heard=[]
 if mode=="denied":
     emit(type="error",message="meetings are not enabled")
     raise SystemExit(2)
@@ -688,7 +819,11 @@ for raw in sys.stdin:
     if line["type"]=="end":
         emit(type="ended")
         break
+    if line["type"]=="heard": heard.append(line["text"]); continue
     if line["type"]!="ask": continue
+    if mode=="heard-echo":
+        emit(type="answer",id=line["id"],rev=line["rev"],text=json.dumps(heard))
+        continue
     if mode in ("withdraw","withdraw-other","withdraw-nomeeting","bogus"):
         emit(type="answer",id=line["id"],rev=line["rev"],text="purpose=%s"%line.get("purpose"))
         if mode=="bogus": emit(type="bogus")
@@ -761,6 +896,20 @@ for raw in sys.stdin:
             _ = await brain.end()
         }
         try check(failed.isEmpty, "Floor sheet lines (failed: \(failed.joined(separator: ", ")))")
+        // H7 (stand#6 rerun): the room's words reach Floor byte for byte, as heard lines.
+        do {
+            let brain = SyntheticsBrain(command: [python, script.path, "heard-echo"], home: directory.path, keyFile: "fixture-key-path",
+                                         brief: "fixture", startSeconds: 1, answerSeconds: 1)
+            let started = await brain.start()
+            try check(started == nil, "valid startup: heard-echo")
+            for text in Self.roomWords { brain.observe(.heard(text)) }
+            let echoed = try await brain.answer("what was heard?")
+            let got = (try? JSONSerialization.jsonObject(with: Data(echoed.utf8))) as? [String] ?? []
+            let ok = got == Self.roomWords && got.map { Array($0.utf8) } == Self.roomWords.map { Array($0.utf8) }
+            print("\(ok ? "PASS" : "FAIL") hearing 7 heard text reaches Floor byte for byte: \(got.count)/\(Self.roomWords.count) lines equal")
+            _ = await brain.end()
+            try check(ok, "heard lines must reach Floor byte for byte")
+        }
         print("PASS Floor client: refused/malformed startup, bool version, stale/old IDs, wrong revision, crash, timeout and pre-registration cancellation")
     }
 
@@ -777,7 +926,11 @@ for raw in sys.stdin:
         var onMeetingEnded: (@Sendable (String) -> Void)?
         var onSheetWithdrawn: (@Sendable (Bool) -> Void)?
         let summary = "fixture employee"
-        let identity: EmployeeVoiceIdentity? = .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: [])
+        var aliases: [String] = []
+        var identity: EmployeeVoiceIdentity? { .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: aliases) }
+        private var heardTexts: [String] = []
+        /// The room's words as the session passed them on, one entry per fragment.
+        var heard: [String] { lock.lock(); defer { lock.unlock() }; return heardTexts }
         private let lock = NSLock()
         private var observed = 0
         var observationCount: Int { lock.lock(); defer { lock.unlock() }; return observed }
@@ -802,6 +955,7 @@ for raw in sys.stdin:
         func observe(_ observation: MeetingObservation) {
             lock.lock(); defer { lock.unlock() }; observed += 1
             if case .spoken(let text, let played, let cutAt) = observation { spoken.append((text, played, cutAt)) }
+            if case .heard(let text) = observation { heardTexts.append(text) }
         }
         func start() async -> String? { nil }
         func stop() {}
@@ -849,9 +1003,12 @@ for raw in sys.stdin:
         func emit(_ event: LiveEvent) { callback?(event) }
         func connect(apiKey: String, instructions: String, model: String, voice: String,
                      lookUp: String?, quiet: String?, askHuman: String?, showPage: String?, scrollPage: String?,
-                     floor: Bool, marksActivity: Bool, context: (limit: Int, keep: Int)?, employeeResponses: Bool) async throws {
+                     floor: Bool, marksActivity: Bool, context: (limit: Int, keep: Int)?, employeeResponses: Bool,
+                     hearing: Hearing?) async throws {
             self.instructions = instructions; self.employeeResponses = employeeResponses; self.askHuman = askHuman != nil
+            self.hearing = hearing
         }
+        var hearing: Hearing?
         func respond(lookUp id: String, answer: String, quietly: Bool) { lock.lock(); defer { lock.unlock() }; responses += 1 }
         func respond(askHuman id: String, result: String, aloud: Bool) {}
         func respond(showPage id: String, result: String) {}

@@ -906,7 +906,7 @@ final class ProbeSession {
                 nudged = false
             }
             if playsAudio { audio.play(pcm) }
-        case .heard(let text): lock.withLock { heard += text }
+        case .heard(let text, _): lock.withLock { heard += text }
         case .said(let text): lock.withLock { said += text }
         case .interrupted:
             let t = now

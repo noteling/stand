@@ -748,9 +748,14 @@ public final class StandSession {
             || !TalkPlan.sections(in: (try? Project.read(settings.talk, root: root)) ?? "").contains(where: { $0.show != nil }) {
             screen = nil
         }
+        // The meeting's language, employee mode only (`syntheticsLanguage`, off by default).
+        let hearing = employeeIdentity.flatMap { identity in
+            brainSettings.syntheticsLanguage.isEmpty ? nil : Hearing(language: brainSettings.syntheticsLanguage, identity: identity)
+        }
         let instructions = try Project.instructions(root: root, talk: settings.talk, brief: settings.brief, canLookUp: brain != nil,
                                                     notesOutline: outline, canAskHuman: settings.canAskHuman, screen: screen != nil,
-                                                    identity: employeeIdentity, sheet: sheet)
+                                                    identity: employeeIdentity, sheet: sheet,
+                                                    language: hearing.map { Hearing.languageName($0.languageCodes[0]) })
         beginText = try Project.stageManagerBegin(root: root)
         carryOnText = try Project.stageManagerCarryOn(root: root)
         if !attending, settings.handsSections {
@@ -830,7 +835,7 @@ public final class StandSession {
         let memory = settings.memory(instructionsCharacters: instructions.count)
         try await live.connect(apiKey: key, instructions: instructions, model: model, voice: voice, lookUp: lookUpTool, quiet: quietTool, askHuman: askHumanTool,
                                showPage: showPageTool, scrollPage: scrollPageTool, floor: !attending, marksActivity: settings.marksActivity, context: memory,
-                               employeeResponses: employeeMode)
+                               employeeResponses: employeeMode, hearing: hearing)
 
         try queue.sync {
             t0 = Date() // session time counts from the moment the voice model is connected
@@ -860,6 +865,10 @@ public final class StandSession {
                 ?? "the voice model keeps all the service lets it")
             if let outline { record("notes_outline", detail: outline) }
             if let sheetNote { record("synthetics_sheet", detail: sheetNote) }
+            if let hearing {
+                record("synthetics_language", detail: "\(hearing.languageCodes[0]) (\(Hearing.languageName(hearing.languageCodes[0]))); listening for: "
+                       + hearing.vocabulary.joined(separator: ", "))
+            }
             if let prompterProblem { record("brain_problem", detail: "the prompter: \(prompterProblem)") }
             if let watchProblem { record("brain_problem", detail: "the watch: \(watchProblem)") }
             if let watch { record("watch", detail: watch.summary) }
@@ -1816,8 +1825,10 @@ public final class StandSession {
         guard !isClosed else { return }
         switch event {
         case .audio(let pcm): standAudio(pcm)
-        case .heard(let text):
+        case .heard(let text, let language):
             (brain as? EmployeeBrain)?.observe(.heard(text))
+            // What language the service heard each fragment as, for counting in a run (stand#6 rerun).
+            if employeeMode, let language { record("heard_language", detail: language + ": " + text) }
             addTranscript(.room, text)
         case .said(let text):
             if employeeMode {
