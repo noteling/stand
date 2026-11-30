@@ -31,6 +31,7 @@ enum SyntheticsProbe {
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        do { try await supersedeChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         // stand#13: resuming after a goAway or a drop, against a scripted server.
         if !(await ResumeProbe.checks()) && sheetFailure == nil { sheetFailure = StandError("Synthetics check failed: resume (see FAIL lines)") }
         func option(_ key: String) -> String? {
@@ -329,12 +330,211 @@ enum SyntheticsProbe {
         try check(failed.isEmpty, "sheet: nothing from the sheet while the employee is still answering (failed: \(failed.joined(separator: ", ")))")
     }
 
+    /// stand#18: a look_it_up that arrives while another is pending. The newest ask wins: the
+    /// pending one is superseded (its call answered quietly at once, its answer dropped when it
+    /// lands), and the new one waits, unsent, until the employee is free. Never two asks in flight.
+    private static func supersedeChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") supersede \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        func meeting(sheet: Bool = false, limit: Double? = nil, prepare: @escaping (ProbeEmployee) -> Void = { _ in }) async throws -> SheetMeeting {
+            try await SheetMeeting(root: root, sheetSetting: sheet, lookUpLimit: limit, prepare: { e in e.slowSeconds = 1.0; prepare(e) })
+        }
+        func asked(_ m: SheetMeeting) -> [String] { m.employee.questions.filter { $0.purpose != "sheet" }.map(\.question) }
+        func responses(_ m: SheetMeeting, _ id: String) -> [(answer: String, quietly: Bool)] {
+            m.voice.lookUpResponses.filter { $0.id == id }.map { ($0.answer, $0.quietly) }
+        }
+        func idle(_ m: SheetMeeting) -> Int { m.idleTurn("Here is what I found.") }
+        /// Waits up to 3 s; a case that never gets there fails on its own line, and the next case still runs.
+        func until(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<300 { if condition() { return true }; try? await Task.sleep(nanoseconds: 10_000_000) }
+            return false
+        }
+
+        // Q1: A pending, B arrives. B is logged on arrival, A is superseded and answered quietly at
+        // once; B goes to the employee only after A lands, and B's answer plays. A's words never play.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a1", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b1", question: "When did M2 ship?")); _ = m.session.log
+            let aAtOnce = responses(m, "a1")
+            let calls = m.entries("lookup_call")
+            let askedEarly = asked(m)
+            _ = await until { responses(m, "b1").count == 1 }
+            let played = idle(m)
+            let ok = calls.count == 2 && calls[0].contains("a1") && calls[1].contains("b1") && calls[1].contains("When did M2 ship?")
+                && aAtOnce.count == 1 && aAtOnce[0].quietly && askedEarly == ["slow: did M2 slip?"]
+                && asked(m) == ["slow: did M2 slip?", "When did M2 ship?"] && m.employee.mostAtOnce == 1
+                && m.entries("lookup_superseded") == ["slow: did M2 slip?"] && played == 4800
+                && responses(m, "a1").count == 1 && m.entries("employee_response_unavailable").isEmpty
+            report("Q1 newest ask waits, then is answered and played", ok,
+                   "calls \(calls), a1 at once \(aAtOnce.count), asked \(asked(m)), most at once \(m.employee.mostAtOnce), played \(played), unavailable \(m.entries("employee_response_unavailable"))")
+        }
+
+        // Q2: exactly one tool response per call id, and the superseded one's before its answer lands;
+        // the superseded answer is logged by length only.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.employee.replyText = "Aster's private words"
+            m.voice.emit(.lookUp(id: "a2", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b2", question: "When did M2 ship?")); _ = m.session.log
+            let early = m.voice.respondedIds
+            _ = await until { responses(m, "b2").count == 1 }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let dropped = m.entries("lookup_answer_superseded")
+            let ids = m.voice.respondedIds
+            let ok = early == ["a2"] && ids.filter { $0 == "a2" }.count == 1 && ids.filter { $0 == "b2" }.count == 1
+                && dropped.count == 1 && dropped[0].contains("characters") && !dropped[0].contains("private")
+            report("Q2 one tool response per call id", ok, "at once \(early), all \(ids), superseded answer \(dropped)")
+        }
+
+        // Q3: A lands while B is still with the employee; B's permit survives A's landing.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a3", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b3", question: "slow: when did M2 ship?")); _ = m.session.log
+            _ = await until { asked(m).count == 2 }
+            let between = idle(m)
+            _ = await until { responses(m, "b3").count == 1 }
+            let played = idle(m)
+            let ok = between == 0 && played == 4800 && m.entries("employee_response_unavailable").isEmpty
+            report("Q3 newest permit survives the superseded answer landing", ok, "played while b3 out \(between), after \(played)")
+        }
+
+        // Q4: a third ask replaces the waiting one; only the newest is sent and played.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a4", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b4", question: "When did M2 ship?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "c4", question: "And M3?")); _ = m.session.log
+            let bAtOnce = responses(m, "b4")
+            _ = await until { responses(m, "c4").count == 1 }
+            let played = idle(m)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let ok = bAtOnce.count == 1 && bAtOnce[0].quietly && responses(m, "b4").count == 1 && m.entries("lookup_replaced") == ["When did M2 ship?"]
+                && asked(m) == ["slow: did M2 slip?", "And M3?"] && played == 4800 && m.entries("lookup_call").count == 3
+            report("Q4 a third ask replaces the waiting one", ok, "b4 \(bAtOnce.count) quietly, asked \(asked(m)), played \(played)")
+        }
+
+        // Q5: the in-flight ask reaches its limit while one waits: only it is given up; the waiting one goes.
+        do {
+            let m = try await meeting(limit: 0.8, prepare: { $0.giveUpEndsAnswer = true; $0.slowSeconds = 3 })
+            defer { m.close() }
+            m.voice.emit(.lookUp(id: "a5", question: "slow: did M2 slip?")); _ = m.session.log
+            try await Task.sleep(nanoseconds: 400_000_000)
+            m.voice.emit(.lookUp(id: "b5", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { responses(m, "b5").count == 1 }
+            let played = idle(m)
+            let ok = m.employee.gaveUp == 1 && asked(m) == ["slow: did M2 slip?", "When did M2 ship?"] && played == 4800
+                && responses(m, "a5").count == 1 && m.employee.mostAtOnce == 1
+            report("Q5 in-flight limit gives up only the in-flight ask", ok, "gave up \(m.employee.gaveUp), asked \(asked(m)), played \(played)")
+        }
+
+        // Q5w: a waiting ask whose own limit runs out is answered quietly, dropped unsent, logged,
+        // and never gives up anything (the in-flight ask, past its own limit, was given up once).
+        do {
+            let m = try await meeting(limit: 0.5, prepare: { $0.slowSeconds = 1.2 })
+            defer { m.close() }
+            m.voice.emit(.lookUp(id: "a5w", question: "slow: did M2 slip?")); _ = m.session.log
+            try await Task.sleep(nanoseconds: 200_000_000)
+            m.voice.emit(.lookUp(id: "b5w", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { !m.entries("lookup_waiting_expired").isEmpty }
+            try await Task.sleep(nanoseconds: 1_000_000_000) // a1 lands by now
+            let b = responses(m, "b5w")
+            let ok = b.count == 1 && b[0].quietly && m.employee.gaveUp == 1 && asked(m) == ["slow: did M2 slip?"]
+                && m.entries("lookup_waiting_expired") == ["When did M2 ship?"] && idle(m) == 0
+            report("Q5w waiting ask's limit drops it unsent, without giving up", ok, "b5w \(b.count), gave up \(m.employee.gaveUp), asked \(asked(m))")
+        }
+
+        // Q6: a hush drops the waiting ask unsent, length only; nothing plays.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a6", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b6", question: "When did M2 ship?")); _ = m.session.log
+            m.session.hush(); _ = m.session.log
+            let b = responses(m, "b6"), hushDrop = m.entries("lookup_dropped_hush")
+            try await Task.sleep(nanoseconds: 1_300_000_000)
+            let played = idle(m)
+            let ok = b.count == 1 && b[0].quietly && responses(m, "b6").count == 1 && asked(m) == ["slow: did M2 slip?"]
+                && hushDrop.count == 1 && hushDrop[0].contains("characters") && !hushDrop[0].contains("M2") && played == 0
+            report("Q6 hush drops the waiting ask unsent", ok, "b6 \(b.count), asked \(asked(m)), logged \(hushDrop), played \(played)")
+        }
+
+        // Q7: a resume while one waits: both lost, the waiting one never sent and never answered
+        // on the new connection (stand#13: no orphan tool response).
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a7", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b7", question: "When did M2 ship?")); _ = m.session.log
+            m.voice.emit(.reconnected("fixture goAway")); _ = m.session.log
+            try await Task.sleep(nanoseconds: 1_300_000_000)
+            let played = idle(m)
+            let lost = m.entries("lookup_lost_on_resume")
+            let ok = responses(m, "b7").isEmpty && responses(m, "a7").count == 1 && asked(m) == ["slow: did M2 slip?"]
+                && lost.sorted() == ["When did M2 ship?", "slow: did M2 slip?"].sorted() && played == 0
+            report("Q7 resume loses the waiting ask unsent", ok, "b7 \(responses(m, "b7").count), asked \(asked(m)), lost \(lost), played \(played)")
+        }
+
+        // Q8: sheet on; while one ask waits nothing plays from the sheet.
+        do {
+            let m = try await meeting(sheet: true); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a8", question: "slow: did M2 slip?")); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b8", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { asked(m).count == 2 }
+            let between = idle(m)
+            let sheetTurns = m.entries("from_sheet").count
+            _ = await until { responses(m, "b8").count == 1 }
+            let ok = between == 0 && sheetTurns == 0 && idle(m) == 4800
+            report("Q8 nothing from the sheet while an ask waits", ok, "played \(between), from_sheet \(sheetTurns)")
+        }
+
+        // Q9: the employee withdraws its sheet while an ask is pending; a second ask still gets through.
+        do {
+            let m = try await meeting(sheet: true); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a9", question: "slow: did M2 slip?")); _ = m.session.log
+            m.employee.withdraw(); _ = m.session.log
+            m.voice.emit(.lookUp(id: "b9", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { responses(m, "b9").count == 1 }
+            let played = idle(m)
+            let ok = played == 4800 && asked(m) == ["slow: did M2 slip?", "When did M2 ship?"]
+            report("Q9 withdraw while pending, then a second ask", ok, "asked \(asked(m)), played \(played)")
+        }
+
+        // Q0: without an employee every call is logged on arrival too.
+        do {
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("stand-supersede-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            defer { try? manager.removeItem(at: scratch) }
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+            }
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            let voice = ProbeVoice(), brain = ProbePlainBrain()
+            let plain = StandSession(root: scratch, label: "supersede-plain-check", settings: settings,
+                                     brainFactory: { brain }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                     voiceKey: { "fixture-no-provider-call" })
+            try await plain.open()
+            defer { plain.closeAndWait(reason: "fixture finished") }
+            voice.emit(.lookUp(id: "p1", question: "When did M2 ship?"))
+            voice.emit(.lookUp(id: "p2", question: "And M3?"))
+            let calls = plain.log.filter { $0.type == "lookup_call" }.map { $0.detail ?? "" }
+            let ok = !voice.employeeResponses && calls.count == 2 && calls[0].contains("p1") && calls[1].contains("p2")
+            report("Q0 non-employee calls are logged on arrival", ok, "calls \(calls)")
+        }
+        try check(failed.isEmpty, "supersede (stand#18): \(failed.joined(separator: ", "))")
+    }
+
     /// One real StandSession for the withdraw cases (stand#9), on a scratch project folder.
     private final class SheetMeeting {
         let session: StandSession, employee: ProbeEmployee, voice = ProbeVoice()
         let played = Counter(), flushes = Counter()
         private let scratch: URL
-        init(root: URL, sheetSetting: Bool, sheetText: String? = nil, sheetSeconds: Double? = nil,
+        init(root: URL, sheetSetting: Bool, sheetText: String? = nil, sheetSeconds: Double? = nil, lookUpLimit: Double? = nil,
              prepare: (ProbeEmployee) -> Void = { _ in }) async throws {
             let manager = FileManager.default
             scratch = manager.temporaryDirectory.appendingPathComponent("stand-withdraw-" + UUID().uuidString, isDirectory: true)
@@ -350,6 +550,7 @@ enum SyntheticsProbe {
             settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
             settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
             if let sheetSeconds { settings.sheetSeconds = sheetSeconds }
+            if let lookUpLimit { settings.lookUpLimit = lookUpLimit }
             let voice = self.voice
             session = StandSession(root: scratch, label: "withdraw-check", settings: settings,
                                    brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
@@ -1280,8 +1481,16 @@ for raw in sys.stdin:
         func stop() {}
         private var gaveUpCount = 0
         var gaveUp: Int { lock.lock(); defer { lock.unlock() }; return gaveUpCount }
-        func giveUp() { lock.lock(); defer { lock.unlock() }; gaveUpCount += 1 }
-        private func began() { lock.lock(); defer { lock.unlock() }; inFlight += 1 }
+        func giveUp() { lock.lock(); defer { lock.unlock() }; gaveUpCount += 1; givenUp = giveUpEndsAnswer }
+        /// How long a "slow:" question takes; 3 s unless a check sets it.
+        var slowSeconds = 3.0
+        /// giveUp() ends the answer under way, as Floor's cancel does (stand#18).
+        var giveUpEndsAnswer = false
+        private var givenUp = false, most = 0
+        /// The most questions the employee was answering at one time.
+        var mostAtOnce: Int { lock.lock(); defer { lock.unlock() }; return most }
+        private var wasGivenUp: Bool { lock.lock(); defer { lock.unlock() }; return givenUp }
+        private func began() { lock.lock(); defer { lock.unlock() }; inFlight += 1; most = max(most, inFlight); givenUp = false }
         private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
         func answer(_ question: String, purpose: String) async throws -> String {
             lock.lock(); asked.append((question, purpose)); lock.unlock()
@@ -1306,7 +1515,12 @@ for raw in sys.stdin:
         private func reply(_ question: String) async throws -> String {
             began(); defer { ended() }
             // "slow:" questions stand for an employee still working when the room moves on.
-            try await Task.sleep(nanoseconds: question.contains("slow:") ? 3_000_000_000 : 50_000_000)
+            let seconds = question.contains("slow:") ? slowSeconds : 0.05
+            let until = Date().addingTimeInterval(seconds)
+            while Date() < until {
+                if wasGivenUp { throw StandError("fixture: the response was cancelled") }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
             if question == "fail" { throw StandError("fixture failure") }
             return replyText ?? "I am Aster, the engineer."
         }
