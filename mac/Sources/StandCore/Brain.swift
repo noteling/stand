@@ -59,6 +59,9 @@ public struct BrainSettings {
     /// takes one request. Bigger than that, and the model reads files through tools, which
     /// takes several. Noteling's name for the same setting.
     public var docsStuffLimitChars = 400_000
+    /// Synthetics mode only, off by default: before connecting, ask the employee for a short
+    /// sheet of stable facts its voice may say without a fresh look-up (Stand #5 trial).
+    public var syntheticsSheet = false
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
     /// A file of MCP servers for the brain, in Claude Code's own format ({"mcpServers": {…}}),
@@ -115,6 +118,7 @@ public struct BrainSettings {
             settings.contextFolder = text("contextFolder") ?? settings.contextFolder
             settings.sources = (json["sources"] as? [[String: Any]] ?? []).map { $0.compactMapValues { $0 as? String } }
             if let limit = json["docsStuffLimitChars"] as? Int, limit >= 0 { settings.docsStuffLimitChars = limit }
+            settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup
