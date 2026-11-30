@@ -30,6 +30,7 @@ enum SyntheticsProbe {
         var sheetFailure: Error?
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
@@ -757,6 +758,205 @@ enum SyntheticsProbe {
         try check(failed.isEmpty, "hearing (failed: \(failed.joined(separator: ", ")))")
     }
 
+    /// Voice fidelity (`syntheticsVerbatim`, off by default): the employee's answer is played as written
+    /// through a speech stream in the session's voice; the voice model learns it silently and plays nothing.
+    private static func verbatimChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") verbatim \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        func json(_ object: Any) -> String {
+            String(decoding: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        }
+        // 1. The setting: off by default, on only for a JSON true.
+        func load(_ text: String?) throws -> Bool {
+            let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("stand-verbatim-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if let text { try Data(text.utf8).write(to: dir.appendingPathComponent("brain.json")) }
+            return BrainSettings.load(root: dir).syntheticsVerbatim
+        }
+        let values = try [load(nil), load("{\"connectionMode\": \"synthetics\"}"), load("{\"syntheticsVerbatim\": true}"),
+                          load("{\"syntheticsVerbatim\": false}"), load("{\"syntheticsVerbatim\": \"yes\"}")]
+        report("1 setting", values == [false, false, true, false, false], "read \(values)")
+
+        // 2. Instructions: off, today's; on, only the relay sentence replaced, with a language and a sheet after it as before.
+        let identity = EmployeeVoiceIdentity(name: "Aster", persona: "You are Aster, an engineer.", aliases: ["A"])
+        let replacement = try String(contentsOf: root.appendingPathComponent("prompts/synthetics-voice-verbatim.md"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let off = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English")
+        let offDefault = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English", verbatim: false)
+        let on = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English", verbatim: true)
+        report("2 instructions", off == offDefault && off.contains(Project.relaySentence) && !on.contains(Project.relaySentence)
+               && on.contains("played to the room directly") && on.replacingOccurrences(of: replacement, with: Project.relaySentence) == off,
+               "off unchanged \(off == offDefault), relay sentence gone \(!on.contains(Project.relaySentence)), on replaces only the sentence \(on.replacingOccurrences(of: replacement, with: Project.relaySentence) == off)")
+        let ordinary = try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true, verbatim: true)
+        report("2b ordinary instructions ignore it", ordinary == (try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true)), "")
+
+        // 3. The speech request, byte for byte, and what each streamed line is taken as.
+        let request = json(GeminiSpeech.request(text: "My records say M2 shipped Nov 26, but the room says it slipped.", voice: "Puck"))
+        let expected = #"{"generation_config":{"speech_config":[{"voice":"Puck"}]},"input":[{"content":[{"text":"My records say M2 shipped Nov 26, but the room says it slipped.","type":"text"}],"type":"user_input"}],"model":"gemini-3.8-flash-tts","response_format":{"mime_type":"audio\/l16","sample_rate":24000,"type":"audio"},"stream":true}"#
+        report("3 speech request", request == expected, request)
+        let pcm = Data(count: 4800)
+        let pieces = [GeminiSpeech.piece("data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"audio\",\"data\":\"\(pcm.base64EncodedString())\"}}"),
+                      GeminiSpeech.piece("data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"x\"}}"),
+                      GeminiSpeech.piece("data: {\"event_type\":\"interaction.start\"}"),
+                      GeminiSpeech.piece("event: message"), GeminiSpeech.piece(""),
+                      GeminiSpeech.piece("data: {\"error\":{\"code\":429,\"message\":\"Your prepayment credits are depleted.\"}}"),
+                      GeminiSpeech.piece("{\"error\":{\"message\":\"model not found\"}}")]
+        report("3b streamed lines", pieces == [.audio(pcm), .nothing, .nothing, .nothing, .nothing, .failed(GeminiLive.outOfCredit), .failed("model not found")],
+               "\(pieces.map { piece -> String in if case .audio(let d) = piece { return "audio \(d.count)" }; return "\(piece)" })")
+
+        // 4. What is spoken: the words as written, Markdown symbols out; nothing else changes.
+        let plain = "I need to correct something: my records say M2 shipped Nov 26 — but I'm not sure, and the room said it slipped."
+        let marked = "## M2\n- **M2** shipped on `Nov 26`, per [my records](https://x.example/m2).\n> I *think* so.\n* snake_case_name stays"
+        let spokenMarked = Verbatim.spoken(marked)
+        report("4 spoken text", Verbatim.spoken(plain) == plain
+               && spokenMarked == "M2\nM2 shipped on Nov 26, per my records.\nI think so.\nsnake_case_name stays", "\(spokenMarked.debugDescription)")
+
+        // 5-. Real sessions.
+        func session(employee: ProbeEmployee?, settingsJSON: String?, speaker: ProbeSpeaker, made: Counter)
+            async throws -> (StandSession, ProbeVoice, Counter, URL) {
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("stand-verbatim-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+            }
+            if let settingsJSON { try Data(settingsJSON.utf8).write(to: scratch.appendingPathComponent("brain.json")) }
+            let voice = ProbeVoice(), played = Counter()
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            let session = StandSession(root: scratch, label: "verbatim-check", settings: settings,
+                                       brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                       voiceKey: { "fixture-no-provider-call" }, speaker: { made.add(1); return speaker })
+            session.onSpeech = { played.add($0.count) }
+            try await session.open()
+            return (session, voice, played, scratch)
+        }
+        let onJSON = "{\"syntheticsVerbatim\": true}"
+        func types(_ s: StandSession) -> [String] { s.log.map(\.type) }
+        // 5. Setting on: the answer goes to the voice model SILENT, and to speech byte for byte in the session's voice.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            employee.replyText = plain
+            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q1", question: "When did M2 ship?"))
+            try await wait("answer") { voice.responseCount > 0 }
+            _ = s.log
+            let response = voice.lookUpResponses.last
+            let request = speaker.requests.last
+            report("5 answer silent to the voice, as written to speech", response?.id == "q1" && response?.answer == plain && response?.quietly == true
+                   && speaker.requests.count == 1 && request.map { Array($0.text.utf8) } == Array(plain.utf8) && request?.voice == s.voice
+                   && request?.key == "fixture-no-provider-call" && voice.instructions.contains("played to the room directly")
+                   && !voice.instructions.contains(Project.relaySentence) && types(s).contains("synthetics_verbatim"),
+                   "quietly \(String(describing: response?.quietly)), speech text equal \(request?.text == plain), voice \(request?.voice ?? "-")")
+            // 6. Nothing of the voice model's own plays between SILENT and the end of the speech.
+            voice.emit(.said("M2 actually shipped Nov 26.")); voice.emit(.audio(pcm)); _ = s.log
+            let beforeSpeech = played.value
+            speaker.send(pcm); _ = s.log
+            let afterFirst = played.value
+            voice.emit(.said("M2 actually shipped.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
+            let duringSpeech = played.value
+            speaker.send(pcm); speaker.end(); _ = s.log
+            try await wait("played as written") { employee.spokenObservations.contains { $0.text == plain && $0.played } }
+            voice.emit(.audio(pcm)); _ = s.log
+            report("6 only the speech plays", beforeSpeech == 0 && afterFirst == pcm.count && duringSpeech == pcm.count && played.value == 2 * pcm.count
+                   && s.lines.filter { $0.text == plain }.count == 1,
+                   "before \(beforeSpeech), first chunk \(afterFirst), voice during \(duringSpeech - afterFirst), after \(played.value - 2 * pcm.count)")
+            let t = types(s)
+            report("6b logged", t.contains("verbatim") && t.contains("verbatim_start") && t.contains("verbatim_played")
+                   && !t.contains("verbatim_failed") && !t.contains("verbatim_cut"), "\(t.filter { $0.hasPrefix("verbatim") })")
+            report("6c employee told spoken once, played", employee.spokenObservations.filter { $0.text == plain }.map(\.played) == [true], "")
+        } catch { report("5-6 session", false, "\(error)") }
+        // 7-10. Hush, the voice model's interruption, a note and the end each stop it; late audio never plays.
+        for stop in ["hush", "interrupted", "note", "finish"] {
+          do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            let long = Data(count: 480_000) // ten seconds: still playing when it is stopped
+            speaker.send(long); _ = s.log
+            switch stop {
+            case "hush": s.hush()
+            case "interrupted": voice.emit(.interrupted)
+            case "note": s.tell("Stop there")
+            default: s.closeAndWait(reason: "fixture finished")
+            }
+            _ = s.log
+            let cancelled = speaker.stream?.cancelled == true
+            speaker.send(pcm); speaker.end(); _ = s.log
+            let told = employee.spokenObservations.filter { $0.text == "I am Aster, the engineer." }
+            report("7 \(stop) stops it", cancelled && played.value == long.count && told.count == 1 && told.first?.played == false
+                   && s.log.contains { $0.type == "verbatim_cut" } && !s.log.contains { $0.type == "verbatim_played" },
+                   "cancelled \(cancelled), late audio played \(played.value - long.count), employee told \(told.map(\.played))")
+            if stop != "finish" { s.closeAndWait(reason: "fixture finished") }
+          } catch { report("7 \(stop) stops it", false, "\(error)") }
+        }
+        // 11. Speech fails before its first sound: nothing is said, it is logged, the employee is told.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            let responses = voice.lookUpResponses.count
+            speaker.end("HTTP 404: model not found"); _ = s.log
+            voice.emit(.said("I am Aster.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
+            let failed = s.log.first { $0.type == "verbatim_failed" }?.detail ?? "none"
+            report("11 failure says nothing", played.value == 0 && failed == "HTTP 404: model not found" && voice.lookUpResponses.count == responses
+                   && employee.spokenObservations.filter { $0.text == "I am Aster, the engineer." }.map(\.played) == [false],
+                   "played \(played.value), logged \(failed)")
+        } catch { report("11 failure", false, "\(error)") }
+        // 12. A replaced voice connection doesn't stop it.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            speaker.send(pcm); voice.emit(.reconnected("fixture")); speaker.send(pcm); _ = s.log
+            report("12 reconnection keeps it", speaker.stream?.cancelled == false && played.value == 2 * pcm.count, "played \(played.value)")
+        } catch { report("12 reconnection", false, "\(error)") }
+        // 13. Markdown in the answer is spoken without its symbols; the voice model still gets the answer as written.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            employee.replyText = marked
+            let (s, voice, _, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "M2?"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            report("13 markdown", speaker.requests.first?.text == spokenMarked && voice.lookUpResponses.last?.answer == marked, "")
+        } catch { report("13 markdown", false, "\(error)") }
+        // 14. Setting off: the voice model says the answer, as today; no speech is made.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: nil, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { voice.responseCount > 0 }
+            voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
+            report("14 setting off", made.value == 0 && voice.lookUpResponses.last?.quietly == false && played.value == pcm.count
+                   && voice.instructions.contains(Project.relaySentence) && !s.log.contains { $0.type.hasPrefix("synthetics_verbatim") || $0.type.hasPrefix("verbatim") },
+                   "speaker made \(made.value), quietly \(String(describing: voice.lookUpResponses.last?.quietly)), played \(played.value)")
+        } catch { report("14 setting off", false, "\(error)") }
+        // 15. Ordinary Stand with the setting on: unchanged.
+        do {
+            let speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch) = try await session(employee: nil, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.said("I am Stand.")); voice.emit(.audio(pcm)); _ = s.log
+            report("15 ordinary Stand", made.value == 0 && played.value == pcm.count && !s.log.contains { $0.type == "synthetics_verbatim" }, "")
+        } catch { report("15 ordinary Stand", false, "\(error)") }
+        try check(failed.isEmpty, "verbatim (failed: \(failed.joined(separator: ", ")))")
+    }
+
     private static func floorChecks(python: String, home: String, key: String, expectedMemory: String?) async throws {
         let brain = SyntheticsBrain(command: [python, "-m", "synthetics"], home: home, keyFile: key,
                                      brief: "Introduce yourself and discuss the team.")
@@ -936,6 +1136,8 @@ for raw in sys.stdin:
         var observationCount: Int { lock.lock(); defer { lock.unlock() }; return observed }
         private var spoken: [(text: String, played: Bool, cutAt: Double?)] = []
         private var inFlight = 0
+        /// What look-ups are answered with; "I am Aster, the engineer." by default.
+        var replyText: String?
         /// What the sheet request is answered with; "I am Aster, the engineer." by default.
         var sheetText: String?
         private var asked: [(question: String, purpose: String?)] = []
@@ -989,8 +1191,34 @@ for raw in sys.stdin:
             // "slow:" questions stand for an employee still working when the room moves on.
             try await Task.sleep(nanoseconds: question.contains("slow:") ? 3_000_000_000 : 50_000_000)
             if question == "fail" { throw StandError("fixture failure") }
-            return "I am Aster, the engineer."
+            return replyText ?? "I am Aster, the engineer."
         }
+    }
+
+    /// Speech played as written, without a provider: the check sends its audio and ends it.
+    private final class ProbeSpeaker: VerbatimSpeaker {
+        final class Stream: VerbatimStream {
+            private let lock = NSLock()
+            private var wasCancelled = false
+            var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return wasCancelled }
+            func cancel() { lock.lock(); defer { lock.unlock() }; wasCancelled = true }
+        }
+        private let lock = NSLock()
+        private var asked: [(text: String, voice: String, key: String)] = []
+        private var onAudio: ((Data) -> Void)?
+        private var onEnd: ((String?) -> Void)?
+        private(set) var stream: Stream?
+        var requests: [(text: String, voice: String, key: String)] { lock.lock(); defer { lock.unlock() }; return asked }
+        func speak(_ text: String, voice: String, apiKey: String,
+                   onAudio: @escaping (Data) -> Void, onEnd: @escaping (String?) -> Void) -> VerbatimStream {
+            lock.lock(); defer { lock.unlock() }
+            asked.append((text, voice, apiKey)); self.onAudio = onAudio; self.onEnd = onEnd
+            let stream = Stream(); self.stream = stream
+            return stream
+        }
+        /// Sent even after a cancel, as a late chunk on the wire would be: the session must drop it.
+        func send(_ pcm: Data) { lock.lock(); let call = onAudio; lock.unlock(); call?(pcm) }
+        func end(_ problem: String? = nil) { lock.lock(); let call = onEnd; lock.unlock(); call?(problem) }
     }
 
     private final class ProbeVoice: VoiceConnection {
@@ -1009,7 +1237,11 @@ for raw in sys.stdin:
             self.hearing = hearing
         }
         var hearing: Hearing?
-        func respond(lookUp id: String, answer: String, quietly: Bool) { lock.lock(); defer { lock.unlock() }; responses += 1 }
+        func respond(lookUp id: String, answer: String, quietly: Bool) {
+            lock.lock(); defer { lock.unlock() }; responses += 1; responded.append((id, answer, quietly))
+        }
+        private var responded: [(id: String, answer: String, quietly: Bool)] = []
+        var lookUpResponses: [(id: String, answer: String, quietly: Bool)] { lock.lock(); defer { lock.unlock() }; return responded }
         func respond(askHuman id: String, result: String, aloud: Bool) {}
         func respond(showPage id: String, result: String) {}
         func respond(scrollPage id: String, result: String) {}
