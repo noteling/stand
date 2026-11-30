@@ -61,6 +61,16 @@ Stand, or, with no answer, if the connection is resumed. Every call is logged `l
 as it arrives, in every mode; then `lookup_superseded`, `lookup_replaced`, `lookup_sent`,
 `lookup_answer_superseded`, `lookup_waiting_expired` or `lookup_dropped_hush` say what became of it.
 
+When someone in the room starts speaking while the employee is answering, the permit is revoked and the
+answer, when it lands, is not said (no old answer is ever played). If room speech was what revoked it,
+and no hush, failure, newer question or reconnection came since, the call gets one response that gives
+the voice model a turn (`WHEN_IDLE`): "The room spoke before the employee's answer arrived, so none of
+it was said. If the room still wants something from the employee, call look_it_up now with the question
+as it stands. Don't answer it yourself. Otherwise stay silent." The answer's words never go to the voice
+model; `lookup_answer_overtaken` logs its length and `lookup_reask_prompt` the question it answered. A
+permit already lost to a note keeps the quiet response. With the sheet in force, a turn the voice model
+takes on that prompt may play from the sheet, as any idle turn may.
+
 ### Opt-in meeting sheet (trial)
 
 `brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)
