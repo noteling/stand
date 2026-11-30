@@ -399,8 +399,15 @@ enum SyntheticsProbe {
             let flushed = m.flushes.value > flushesBefore
             let unplayed = m.employee.spokenObservations.contains { $0.text == "I work on the Larch release." && !$0.played && $0.cutAt != nil }
             let entries = m.entries("from_sheet")
-            report("4 cut during playback", flushed && unplayed && entries == ["(cut off) I work on the Larch release."],
-                   "flushed \(flushed), passed back unplayed \(unplayed), from_sheet \(entries)")
+            let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
+            report("4 cut during playback", flushed && unplayed && entries == ["(cut off) I work on the Larch release."]
+                   && logged == ["withdrawn after 0 sheet turns"],
+                   "flushed \(flushed), passed back unplayed \(unplayed), from_sheet \(entries), log \(logged)")
+            // The cut part is gone from Stand's timeline too: an answer after it plays out at once,
+            // not after the 5 s the withdrawn turn would have taken.
+            _ = try await m.answeredTurn("q4", "What did you ship?", words: "Larch.")
+            let soon = (try? await wait("answer played") { m.employee.spokenObservations.contains { $0.text == "Larch." && $0.played } }) != nil
+            report("4 timeline cut", soon, "answer played within 3 s \(soon)")
             m.close()
         }
         // 5. stand#8 alone: the room interrupts in that window, no withdrawal: one cut-off entry.
@@ -509,6 +516,21 @@ enum SyntheticsProbe {
             let answered = m.played.value - bytesBefore
             let idle = m.idleTurn("I am Aster, the engineer.")
             report("15 outstanding look-up", answered == pcm && idle == 0, "answer played \(answered), idle after \(idle)")
+            m.close()
+        }
+        // 17. A sheet turn cut earlier leaves nothing behind: a later withdrawal while an
+        // answered turn plays cuts nothing.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = m.idleTurn("I work on the Larch release.", bytes: long)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.interrupted); _ = m.session.log
+            _ = try await m.answeredTurn("q17", "What did you ship?", words: "Larch.", bytes: 12_000, complete: false)
+            let flushesBefore = m.flushes.value
+            m.employee.withdraw(); _ = m.session.log
+            m.voice.emit(.turnComplete); _ = m.session.log
+            try await wait("answered turn played") { m.employee.spokenObservations.contains { $0.text == "Larch." && $0.played } }
+            report("17 earlier cut leaves no sheet turn", m.flushes.value == flushesBefore, "flushed \(m.flushes.value > flushesBefore)")
             m.close()
         }
         // 16. A second sheet turn generated while the first still plays: both cut, both logged once.

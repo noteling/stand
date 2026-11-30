@@ -2996,8 +2996,8 @@ public final class StandSession {
             return
         }
         let before = sheetTurns
-        let audible = (employeeTurnFromSheet && employeeAudioWasQueued)
-            || (employeePlaybackFromSheet && !employeePlaybackText.isEmpty)
+        // Each flag is set only with audio queued (play, employeeTurnEnded) and cleared with it.
+        let audible = employeeTurnFromSheet || employeePlaybackFromSheet
         employeeGate.withdrawSheet()
         sheetWithdrawn = true
         if audible {
