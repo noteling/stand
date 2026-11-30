@@ -33,6 +33,7 @@ enum SyntheticsProbe {
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await supersedeChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await overtakenChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        do { try await pauseChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         // stand#13: resuming after a goAway or a drop, against a scripted server.
         if !(await ResumeProbe.checks()) && sheetFailure == nil { sheetFailure = StandError("Synthetics check failed: resume (see FAIL lines)") }
         func option(_ key: String) -> String? {
@@ -666,6 +667,166 @@ enum SyntheticsProbe {
             report(name, ok, "a6 \(responses(m, "a6").map(\.quietly)), own turn \(own), played \(played), from_sheet \(sheetTurns)")
         }
         try check(failed.isEmpty, "overtaken (stand#18): \(failed.joined(separator: ", "))")
+    }
+
+    /// stand#21: a room turn that passes with nothing said and nothing looked up pauses sheet turns until
+    /// the employee answers a question asked since; a withdrawn sheet stays withdrawn. Fixtures only.
+    private static func pauseChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") pause \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        func text(_ name: String) -> String {
+            ((try? String(contentsOf: root.appendingPathComponent("prompts/" + name), encoding: .utf8)) ?? "(no prompts/\(name))")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let pausedText = text("synthetics-sheet-paused.txt"), resumedText = text("synthetics-sheet-resumed.txt")
+        let rule = "If anyone in the meeting has said something that contradicts, corrects or updates a fact on the sheet, never say that fact from the sheet again, even when asked about it directly: call `look_it_up`."
+        let paused = "sheet_paused: kept_quiet room turn"
+        func meeting(sheet: Bool = true, limit: Double? = nil) async throws -> SheetMeeting {
+            try await SheetMeeting(root: root, sheetSetting: sheet, lookUpLimit: limit, prepare: { e in e.slowSeconds = 0.6 })
+        }
+        /// The sheet's changes in the log, in order, without the line saying how it was written:
+        /// withdrawals as their synthetics_sheet detail, pauses and resumes as "<type>: <detail>".
+        func changes(_ m: SheetMeeting) -> [String] {
+            m.session.log.compactMap { e -> String? in
+                switch e.type {
+                case "synthetics_sheet": return (e.detail ?? "").hasSuffix(" characters") ? nil : e.detail ?? ""
+                case "sheet_paused", "sheet_resumed": return "\(e.type): \(e.detail ?? "")"
+                default: return nil
+                }
+            }
+        }
+        func told(_ m: SheetMeeting, _ text: String) -> Int { m.voice.informs.filter { $0 == text }.count }
+        func settle() async { try? await Task.sleep(nanoseconds: 300_000_000) }
+        /// The room speaks and the voice calls nothing_to_say: no sound, no look-up.
+        func passes(_ m: SheetMeeting) { m.roomSpeaks(); m.voice.emit(.keptQuiet); _ = m.session.log }
+        let fact = "Larch milestone M2 shipped on 2026-11-26."
+
+        // S1 (fail-first): the room speaks, the voice keeps quiet, then a sheet turn: blocked, the voice told once.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            passes(m)
+            let bytes = m.idleTurn(fact)
+            await settle()
+            let sheetLines = changes(m), blocked = m.entries("employee_speech_blocked").count
+            let ok = bytes == 0 && blocked == 1 && m.entries("from_sheet").isEmpty && sheetLines == [paused] && told(m, pausedText) == 1
+            report("S1 a room turn passed unanswered pauses the sheet", ok,
+                   "played \(bytes), blocked \(blocked), from_sheet \(m.entries("from_sheet").count), sheet \(sheetLines), told \(told(m, pausedText))")
+        }
+
+        // S2: the voice answered the room from the sheet, then kept quiet: no pause, the next sheet turn plays.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.roomSpeaks()
+            let first = m.idleTurn("I'm Aster.")
+            m.voice.emit(.keptQuiet); _ = m.session.log
+            let second = m.idleTurn(fact)
+            await settle()
+            let ok = first == 4800 && second == 4800 && changes(m).isEmpty && m.entries("from_sheet").count == 2
+                && told(m, pausedText) == 0
+            report("S2 kept quiet after a sheet answer: no pause", ok,
+                   "played \(first), \(second), sheet \(changes(m)), from_sheet \(m.entries("from_sheet").count)")
+        }
+
+        // S3 (fail-first): paused, then a look-up is answered and played: sheet turns play again, the voice told.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            passes(m)
+            let answered = try await m.answeredTurn("q3", "When did M2 ship?", words: "It slipped.")
+            let after = m.idleTurn("I'm Aster.")
+            await settle()
+            let ok = answered == 4800 && after == 4800 && changes(m) == [paused, "sheet_resumed: q3"]
+                && told(m, pausedText) == 1 && told(m, resumedText) == 1 && m.entries("from_sheet") == ["I'm Aster."]
+            report("S3 an answered look-up ends the pause", ok,
+                   "answered \(answered), after \(after), sheet \(changes(m)), told \(told(m, pausedText))/\(told(m, resumedText))")
+        }
+
+        // S4 (fail-first): a look-up asked before the pause lands: the pause stays, nothing from the sheet plays.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a4", question: "slow: what is M2?")); _ = m.session.log
+            passes(m)
+            try await SyntheticsProbe.wait("response to a4") { m.voice.lookUpResponses.contains { $0.id == "a4" } }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let bytes = m.idleTurn(fact)
+            await settle()
+            let ok = bytes == 0 && changes(m) == [paused] && told(m, resumedText) == 0 && m.entries("from_sheet").isEmpty
+            report("S4 an answer to a question asked before the pause doesn't end it", ok,
+                   "played \(bytes), sheet \(changes(m)), from_sheet \(m.entries("from_sheet").count)")
+        }
+
+        // S4b (fail-first): paused, then a look-up that runs out of time: no answer, so the pause stays.
+        do {
+            let m = try await meeting(limit: 0.3); defer { m.close() }
+            passes(m)
+            m.voice.emit(.lookUp(id: "a4b", question: "slow: what is M2?")); _ = m.session.log
+            try await SyntheticsProbe.wait("response to a4b") { m.voice.lookUpResponses.contains { $0.id == "a4b" } }
+            try await Task.sleep(nanoseconds: 600_000_000)
+            let bytes = m.idleTurn(fact)
+            await settle()
+            let ok = bytes == 0 && changes(m) == [paused] && m.entries("employee_response_unavailable") == ["gave up waiting"]
+            report("S4b a failed look-up doesn't end the pause", ok,
+                   "played \(bytes), sheet \(changes(m)), unavailable \(m.entries("employee_response_unavailable"))")
+        }
+
+        // S5 (fail-first): paused, then the sheet is withdrawn, then a look-up is answered: the sheet stays withdrawn.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            passes(m)
+            m.employee.withdraw(); _ = m.session.log
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let answered = try await m.answeredTurn("q5", "When did M2 ship?", words: "It slipped.")
+            let after = m.idleTurn(fact)
+            await settle()
+            let ok = answered == 4800 && after == 0 && changes(m) == [paused, "withdrawn after 0 sheet turns"]
+                && told(m, resumedText) == 0 && m.entries("from_sheet").isEmpty
+            report("S5 a resume after a withdrawal doesn't bring the sheet back", ok,
+                   "answered \(answered), after \(after), sheet \(changes(m)), told \(told(m, resumedText))")
+        }
+
+        // S6: the voice looked the room's question up, then kept quiet: no pause.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.roomSpeaks()
+            m.voice.emit(.lookUp(id: "q6", question: "When did M2 ship?")); _ = m.session.log
+            try await SyntheticsProbe.wait("response to q6") { m.voice.lookUpResponses.contains { $0.id == "q6" } }
+            m.voice.emit(.keptQuiet); _ = m.session.log
+            let bytes = m.idleTurn("I'm Aster.")
+            let sheetTurn = m.idleTurn(fact)
+            await settle()
+            let ok = bytes == 4800 && sheetTurn == 4800 && changes(m).isEmpty && told(m, pausedText) == 0
+            report("S6 a look-up since the room spoke: no pause", ok,
+                   "played \(bytes), \(sheetTurn), sheet \(changes(m))")
+        }
+
+        // S7: kept quiet with nobody having spoken: no pause.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.keptQuiet); _ = m.session.log
+            let bytes = m.idleTurn("I'm Aster.")
+            await settle()
+            let ok = bytes == 4800 && changes(m).isEmpty
+            report("S7 kept quiet with no room speech: no pause", ok, "played \(bytes), sheet \(changes(m))")
+        }
+
+        // S8: the setting off: the same turn pauses nothing and tells the voice nothing; the rule isn't in its instructions.
+        do {
+            let m = try await meeting(sheet: false); defer { m.close() }
+            passes(m)
+            await settle()
+            let ok = changes(m).isEmpty && told(m, pausedText) == 0 && !m.voice.instructions.contains(rule)
+            report("S8 setting off: nothing paused", ok, "sheet \(changes(m)), told \(told(m, pausedText))")
+        }
+
+        // S9: with the sheet, the voice's instructions carry the rule for a contradicted fact (P1, bytes only).
+        do {
+            let m = try await meeting(); defer { m.close() }
+            report("S9 the sheet instructions carry the contradicted-fact rule", m.voice.instructions.contains(rule),
+                   "rule in instructions: \(m.voice.instructions.contains(rule))")
+        }
+        try check(failed.isEmpty, "pause (stand#21): \(failed.joined(separator: ", "))")
     }
 
     /// One real StandSession for the withdraw cases (stand#9), on a scratch project folder.

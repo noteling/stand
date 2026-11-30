@@ -47,13 +47,16 @@ public struct EmployeeSpeechGate {
     /// True only when the employee supplied a sheet and the setting is on, until the
     /// employee withdraws it (stand#9); there is no way back on for the meeting.
     public private(set) var sheet: Bool
+    /// stand#21: a room turn passed with nothing said and nothing looked up, so the employee may not
+    /// have seen what was said: no sheet turn until the next answered look-up. Only with a sheet in force.
+    public private(set) var paused = false
     public init(sheet: Bool = false) { self.sheet = sheet }
     public func mayPlay(lookUpOutstanding: Bool) -> Bool {
         authorized || fromSheet(lookUpOutstanding: lookUpOutstanding)
     }
     /// A turn the sheet permits: sheet mode, no correlated answer, no look-up outstanding.
     public func fromSheet(lookUpOutstanding: Bool) -> Bool {
-        sheet && !authorized && requested == nil && !lookUpOutstanding
+        sheet && !paused && !authorized && requested == nil && !lookUpOutstanding
     }
     /// The call whose answer would permit the next turn, while it has not been revoked.
     public var requestedID: String? { requested }
@@ -64,7 +67,19 @@ public struct EmployeeSpeechGate {
         return true
     }
     /// The sheet is withdrawn: from now on only a correlated answer permits a turn.
-    public mutating func withdrawSheet() { sheet = false }
+    public mutating func withdrawSheet() { sheet = false; paused = false }
+    /// Pauses sheet turns; false when there is no sheet in force or it is paused already.
+    @discardableResult public mutating func pauseSheet() -> Bool {
+        guard sheet, !paused else { return false }
+        paused = true
+        return true
+    }
+    /// Ends a pause; false when nothing was paused. A withdrawn sheet stays withdrawn.
+    @discardableResult public mutating func resumeSheet() -> Bool {
+        guard sheet, paused else { return false }
+        paused = false
+        return true
+    }
     public mutating func revoke() { requested = nil; authorized = false }
     public mutating func voiceTurnEnded() { if authorized { revoke() } }
 }

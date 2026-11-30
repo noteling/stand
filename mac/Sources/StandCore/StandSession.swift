@@ -328,6 +328,12 @@ public final class StandSession {
     private var sheetWithdrawn = false
     private var sheetTurns = 0
     private var sheetWithdrawnText = ""
+    /// stand#21: what the voice is told when sheet turns pause and when they may go on again.
+    private var sheetPausedText = "", sheetResumedText = ""
+    /// stand#21: the room has spoken since the voice last made a sound or a look-up.
+    private var roomUnanswered = false
+    /// stand#21: when sheet turns were paused; only a look-up called since then ends the pause.
+    private var sheetPausedAt: Double?
     /// stand#9 F1: the sheet request is sent and not yet answered (touched only on `queue`).
     private var sheetAskOutstanding = false
     /// Voice fidelity (`syntheticsVerbatim`): what speaks the employee's answer as written, and the key it uses.
@@ -702,6 +708,8 @@ public final class StandSession {
             onUpdate?(.brainBusy("the employee is writing its meeting sheet"))
             let asked = now
             sheetWithdrawnText = try Project.read("prompts/synthetics-sheet-withdrawn.txt", root: root)
+            sheetPausedText = try Project.read("prompts/synthetics-sheet-paused.txt", root: root)
+            sheetResumedText = try Project.read("prompts/synthetics-sheet-resumed.txt", root: root)
             // The gate is queue state: a withdrawal that comes while the request is outstanding
             // (or in the same read as its answer) is latched there, and the answer installs no sheet.
             queue.sync { sheetAskOutstanding = true }
@@ -1810,6 +1818,7 @@ public final class StandSession {
                 // The cause is kept at revoke time (stand#18): only room speech earns the answer's call a re-ask prompt.
                 if let id = employeeGate.requestedID, lookUps[id] != nil { lookUps[id]?.overtakenByRoom = true }
                 revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity)
+                roomUnanswered = true
             }
             roomSpeaking = true
             roomBeganAt = t
@@ -1949,6 +1958,7 @@ public final class StandSession {
             record("floor_open", at: floorOpenAt)
         case .keptQuiet:
             record("kept_quiet")
+            if employeeMode, roomUnanswered { pauseSheet() }
             noteHandedAt = nil // it has read the note and has nothing to say: the talk can go on
             // Mid-talk, saying nothing is a stall: tell it to carry on without waiting out the usual pause.
             if stoppedForNote, !floorIsOpen {
@@ -2023,6 +2033,7 @@ public final class StandSession {
         record("lookup_call", detail: "\(id): \(question)")
         var waits = false
         if employeeMode {
+            roomUnanswered = false
             revokeEmployeeSpeech()
             // stand#18: the newest question wins. The employee answers one at a time, so while it is at
             // work the new question waits; the one under way is superseded and a waiting one replaced.
@@ -2134,6 +2145,8 @@ public final class StandSession {
             record("lookup_answer_superseded", detail: String(format: "%.1f s: %d characters%@", now - asked, answer.count, note.map { " (\($0))" } ?? ""))
             return
         }
+        // stand#21: the employee has answered a question asked after the pause, so it has seen what the room said.
+        if employeeMode, note == nil, let paused = sheetPausedAt, lookUp.asked >= paused { resumeSheet(after: id) }
         if employeeMode {
             let hushedSince = hushedAt.map { $0 > asked } ?? false
             guard note == nil, !hushedSince, employeeGate.authorize(id) else {
@@ -2328,6 +2341,7 @@ public final class StandSession {
             guard employeeMayPlay else { employeeSpeechBlocked(); return }
             if !employeeAudioWasQueued, employeeFromSheet { employeeTurnFromSheet = true }
             employeeAudioWasQueued = true
+            roomUnanswered = false
         }
         let t = now
         if standSegments.isEmpty, settings.echoSettle > 0 { deafUntil = t + settings.echoSettle }
@@ -3192,6 +3206,25 @@ public final class StandSession {
         record("synthetics_sheet", detail: "withdrawn after \(before) sheet turn\(before == 1 ? "" : "s")")
     }
 
+    /// stand#21: a room turn passed with nothing said and nothing looked up. Whatever was said
+    /// (a correction to the sheet, perhaps) has not been through the employee, so no sheet turn
+    /// plays until the employee answers a question asked after now. The voice is told.
+    private func pauseSheet() {
+        guard employeeGate.pauseSheet() else { return }
+        sheetPausedAt = now
+        live?.inform(sheetPausedText)
+        record("sheet_paused", detail: "kept_quiet room turn")
+    }
+
+    /// The employee answered a question asked since the pause: by then it had every heard line
+    /// before the question, and could have withdrawn the sheet. A withdrawn sheet stays withdrawn.
+    private func resumeSheet(after id: String) {
+        sheetPausedAt = nil
+        guard employeeGate.resumeSheet() else { return }
+        live?.inform(sheetResumedText)
+        record("sheet_resumed", detail: id)
+    }
+
     private func recordSheetTurn(_ detail: String) {
         sheetTurns += 1
         record("from_sheet", detail: detail)
@@ -3240,6 +3273,7 @@ public final class StandSession {
         guard !isClosed, let turn = verbatim, turn.generation == generation, !turn.ended else { return }
         if !turn.audioQueued {
             verbatim?.audioQueued = true
+            roomUnanswered = false
             record("verbatim_start", detail: String(format: "%.2f s after the answer", now - turn.answeredAt))
             addTranscript(.stand, turn.text)
             if turnOpenSince != nil {
