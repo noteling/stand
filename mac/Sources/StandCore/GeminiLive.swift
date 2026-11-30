@@ -71,6 +71,24 @@ public struct Hearing: Equatable, Sendable {
     public init(languageCodes: [String], vocabulary: [String]) {
         self.languageCodes = languageCodes; self.vocabulary = vocabulary
     }
+    /// For a meeting in `language` with this employee: its name and aliases, each once, blanks left out.
+    public init(language: String, identity: EmployeeVoiceIdentity) {
+        var words: [String] = []
+        for word in [identity.name] + identity.aliases {
+            let word = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !word.isEmpty, !words.contains(word) { words.append(word) }
+        }
+        self.init(languageCodes: [language], vocabulary: words)
+    }
+    /// A BCP-47 code as a setting may give it: "en", "en-US", "zh-Hant-TW". Anything else is no language.
+    public static func isLanguageCode(_ code: String) -> Bool {
+        code.range(of: #"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$"#, options: .regularExpression) != nil
+    }
+    /// The language's English name, for the voice's instructions: "en-US" is "English". Unknown: the code.
+    public static func languageName(_ code: String) -> String {
+        let language = String(code.split(separator: "-").first ?? Substring(code))
+        return Locale(identifier: "en").localizedString(forLanguageCode: language) ?? code
+    }
 }
 
 public final class GeminiLive: VoiceConnection {
@@ -233,14 +251,17 @@ public final class GeminiLive: VoiceConnection {
 
     /// The input transcription's options. No `Hearing`: none, `{}`, as before.
     static func transcription(_ hearing: Hearing?) -> [String: Any] {
-        return [String: Any]() // STUB
+        guard let hearing else { return [String: Any]() }
+        var options: [String: Any] = ["languageCodes": hearing.languageCodes]
+        if !hearing.vocabulary.isEmpty { options["customVocabulary"] = hearing.vocabulary }
+        return options
     }
 
     /// A fragment of the room's speech from a `serverContent` message, with its language when given.
     public static func heard(_ content: [String: Any]) -> LiveEvent? {
         guard let transcription = content["inputTranscription"] as? [String: Any],
               let text = transcription["text"] as? String, !text.isEmpty else { return nil }
-        return .heard(text) // STUB
+        return .heard(text, language: (transcription["languageCode"] as? String).flatMap { $0.isEmpty ? nil : $0 })
     }
 
     /// Microphone audio: mono 16-bit little-endian PCM at 16 kHz.

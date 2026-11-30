@@ -123,7 +123,7 @@ public struct BrainSettings {
             settings.sources = (json["sources"] as? [[String: Any]] ?? []).map { $0.compactMapValues { $0 as? String } }
             if let limit = json["docsStuffLimitChars"] as? Int, limit >= 0 { settings.docsStuffLimitChars = limit }
             settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
-            // STUB: syntheticsLanguage not read yet
+            if let code = text("syntheticsLanguage"), Hearing.isLanguageCode(code) { settings.syntheticsLanguage = code }
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup

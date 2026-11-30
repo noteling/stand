@@ -1,0 +1,1 @@
+The meeting is in {language}. Hear the room as {language}, speak {language}, and write every `look_it_up` question in {language}. When a word sounds like another language, it is most likely {language}, or one of this employee's names: someone who says something like {names} is most likely speaking to this employee.

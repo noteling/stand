@@ -189,9 +189,17 @@ public enum Project {
                 .replacingOccurrences(of: "{name}", with: identity.name)
                 .replacingOccurrences(of: "{persona}", with: identity.persona)
                 .replacingOccurrences(of: "{aliases}", with: identity.aliases.joined(separator: ", "))
+            // A meeting language (`syntheticsLanguage`) adds one paragraph; without one, nothing.
+            let names = ([identity.name] + identity.aliases).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            let spoken = try language.map {
+                voice + "\n\n" + (try read("prompts/synthetics-voice-language.md", root: root))
+                    .replacingOccurrences(of: "{language}", with: $0)
+                    .replacingOccurrences(of: "{names}", with: names.joined(separator: " or "))
+            } ?? voice
             // No sheet: exactly the instructions above, unchanged.
-            guard let sheet else { return voice }
-            return voice + "\n\n" + (try read("prompts/synthetics-voice-sheet.md", root: root))
+            guard let sheet else { return spoken }
+            return spoken + "\n\n" + (try read("prompts/synthetics-voice-sheet.md", root: root))
                 .replacingOccurrences(of: "{sheet}", with: demote(sheet))
         }
         let outline = try notesOutline.map { "\n\n" + (try read("prompts/notes-outline.md", root: root)).replacingOccurrences(of: "{outline}", with: $0) } ?? ""

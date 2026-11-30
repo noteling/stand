@@ -682,7 +682,7 @@ enum SyntheticsProbe {
         let withSheet = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English")
         let line = "The meeting is in English."
         report("3 instructions", !without.contains("The meeting is in") && with.hasPrefix(without) && with.contains(line)
-               && with.contains("Write every `look_it_up` question in English") && with.contains("Aster or A")
+               && with.contains("write every `look_it_up` question in English") && with.contains("Aster or A")
                && withSheet.hasPrefix(with) && withSheet.contains("Aster works on Larch."),
                "without has no line \(!without.contains("The meeting is in")), with adds it \(with.hasPrefix(without) && with.contains(line)), sheet after \(withSheet.hasPrefix(with))")
         let ordinary = try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true, language: "English")
