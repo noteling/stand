@@ -119,6 +119,25 @@ enum SyntheticsProbe {
         voice.emit(.heard("An unidentified person in the room")); _ = session.log
         try await wait("observations") { employee.observationCount >= 3 }
 
+        // R8 (stand#13): a look-up still outstanding when the connection is resumed. The resumed
+        // conversation never issued its id: no tool response goes to it, and both ends are logged.
+        do {
+            voice.emit(.lookUp(id: "r8", question: "slow: when did M2 ship?"))
+            voice.emit(.reconnected("fixture goAway"))
+            var waited = 0
+            while waited < 600, !session.log.contains(where: { $0.type == "lookup_answer_after_resume" }) {
+                try await Task.sleep(nanoseconds: 10_000_000); waited += 1
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let log = session.log
+            let lost = log.filter { $0.type == "lookup_lost_on_resume" }.map { $0.detail ?? "" }
+            let after = log.filter { $0.type == "lookup_answer_after_resume" }.map { $0.detail ?? "" }
+            let sent = voice.respondedIds.filter { $0 == "r8" }.count
+            let ok = lost == ["slow: when did M2 ship?"] && after.count == 1 && !after[0].contains("Aster") && after[0].contains("characters") && sent == 0
+            print("\(ok ? "PASS" : "FAIL") resume R8 look-up outstanding across a resume: tool responses to r8 \(sent), lost \(lost), answer after resume \(after)")
+            try check(ok, "R8: a look-up outstanding across a resume is logged and gets no tool response")
+        }
+
         // The same maintained session remains unrestricted when it has no employee brain.
         let ordinaryVoice = ProbeVoice(), ordinaryPlayed = Counter()
         let ordinary = StandSession(root: scratch, label: "ordinary-check", settings: settings,
@@ -1312,6 +1331,7 @@ for raw in sys.stdin:
         }
         private var responded: [(id: String, answer: String, quietly: Bool)] = []
         var lookUpResponses: [(id: String, answer: String, quietly: Bool)] { lock.lock(); defer { lock.unlock() }; return responded }
+        var respondedIds: [String] { lock.lock(); defer { lock.unlock() }; return responded.map(\.id) }
         func respond(askHuman id: String, result: String, aloud: Bool) {}
         func respond(showPage id: String, result: String) {}
         func respond(scrollPage id: String, result: String) {}

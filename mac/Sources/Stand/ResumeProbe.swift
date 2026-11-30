@@ -220,6 +220,18 @@ enum ResumeProbe {
                 let ok = events.reconnected.isEmpty && events.closed.isEmpty && server.all.count == 2
                 report("R7 close during the wait stops the retries", ok, describe(server, events))
             }
+            // R8c: an answer sent while a resume is being set up goes on the old connection, which is then cancelled.
+            do {
+                let (live, server, events) = try await connected([.acceptAfter(0.5)])
+                server.all[0].deliver(["goAway": ["timeLeft": "10s"]])
+                try await settle(0.2)
+                live.respond(lookUp: "c8-answer", answer: "fixture answer")
+                try await settle(0.8)
+                let s = server.all
+                let ok = events.reconnected.count == 1 && s.count == 2 && s[0].sentContains("c8-answer") && s[0].cancelled && !s[1].sentContains("c8-answer")
+                report("R8c answer during the resume goes on the old connection, then cancelled", ok, describe(server, events))
+                live.close()
+            }
             // R7b: close() while a later attempt is being set up: the accepted connection is cancelled, nothing reconnects.
             do {
                 let (live, server, events) = try await connected([.refuse(alreadyConnected), .acceptAfter(0.6)])
