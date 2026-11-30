@@ -489,6 +489,9 @@ public final class StandSession {
         /// stand#18: not sent yet. The employee answers one question at a time, so the newest
         /// question waits for the one under way.
         var waiting = false
+        /// stand#18: room speech revoked the permit this call's answer was to use. When the answer
+        /// lands, the voice model is told nothing was said and may ask again.
+        var overtakenByRoom = false
     }
     /// The look-up the employee is at work on (employee mode), until its brain call returns.
     private var brainBusyWith: String?
@@ -1803,7 +1806,11 @@ public final class StandSession {
         if !roomSpeaking {
             // With marked activity the answer played as written stops when an utterance starts, as the voice
             // model's own speech stops when the service is told of it; a sound alone revokes only the permit.
-            if employeeMode { revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity) }
+            if employeeMode {
+                // The cause is kept at revoke time (stand#18): only room speech earns the answer's call a re-ask prompt.
+                if let id = employeeGate.requestedID, lookUps[id] != nil { lookUps[id]?.overtakenByRoom = true }
+                revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity)
+            }
             roomSpeaking = true
             roomBeganAt = t
             record("room_start")
@@ -2005,6 +2012,9 @@ public final class StandSession {
     private static let noEmployeeResponse = "No current employee response. Stay silent; a new opportunity needs a new request."
     /// What it is told for a look-up a newer one replaced (stand#18).
     private static let replacedResponse = "Replaced by your newer question. Stay silent; its answer comes in the response to that one."
+    /// What it is told, as a turn of its own, when room speech overtook the only answer (stand#18).
+    /// The answer's words never go with it.
+    private static let overtakenResponse = "The room spoke before the employee's answer arrived, so none of it was said. If the room still wants something from the employee, call look_it_up now with the question as it stands. Don't answer it yourself. Otherwise stay silent."
 
     /// Stand asked its brain something. The answer goes back to the voice model as the
     /// point to make; Stand says it in its own words.
@@ -2128,8 +2138,15 @@ public final class StandSession {
             let hushedSince = hushedAt.map { $0 > asked } ?? false
             guard note == nil, !hushedSince, employeeGate.authorize(id) else {
                 employeeGate.revoke()
-                live?.respond(lookUp: id, answer: Self.noEmployeeResponse, quietly: true)
+                // stand#18: room speech, and nothing else since, kept the room from hearing it. The call
+                // gets one response that gives the voice model a turn to ask again; the answer stays here.
+                let reAsk = note == nil && !hushedSince && lookUp.overtakenByRoom
+                live?.respond(lookUp: id, answer: reAsk ? Self.overtakenResponse : Self.noEmployeeResponse, quietly: !reAsk)
                 record("employee_response_unavailable", detail: note ?? "overtaken")
+                if note == nil {
+                    record("lookup_answer_overtaken", detail: String(format: "%.1f s: %d characters", now - asked, answer.count))
+                }
+                if reAsk { record("lookup_reask_prompt", detail: lookUp.question) }
                 return
             }
         }

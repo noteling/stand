@@ -32,6 +32,7 @@ enum SyntheticsProbe {
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await supersedeChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        do { try await overtakenChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         // stand#13: resuming after a goAway or a drop, against a scripted server.
         if !(await ResumeProbe.checks()) && sheetFailure == nil { sheetFailure = StandError("Synthetics check failed: resume (see FAIL lines)") }
         func option(_ key: String) -> String? {
@@ -531,6 +532,142 @@ enum SyntheticsProbe {
         try check(failed.isEmpty, "supersede (stand#18): \(failed.joined(separator: ", "))")
     }
 
+    /// stand#18 residual: room speech overtakes the only answer. The call gets one response that gives the
+    /// voice model a turn to ask again (never the answer's words); every other cause keeps today's quiet one.
+    /// ProbeVoice calls nothing on its own while its call is pending, as a blocking look_it_up does.
+    private static func overtakenChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") overtaken \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        func meeting(sheet: Bool = false, limit: Double? = nil) async throws -> SheetMeeting {
+            try await SheetMeeting(root: root, sheetSetting: sheet, lookUpLimit: limit, prepare: { e in
+                e.slowSeconds = 0.6; e.replyText = "Aster's private words"
+            })
+        }
+        func asked(_ m: SheetMeeting) -> [String] { m.employee.questions.filter { $0.purpose != "sheet" }.map(\.question) }
+        func responses(_ m: SheetMeeting, _ id: String) -> [(answer: String, quietly: Bool)] {
+            m.voice.lookUpResponses.filter { $0.id == id }.map { ($0.answer, $0.quietly) }
+        }
+        func until(_ condition: () -> Bool) async -> Bool {
+            for _ in 0..<300 { if condition() { return true }; try? await Task.sleep(nanoseconds: 10_000_000) }
+            return false
+        }
+        let prompt = "The room spoke before the employee's answer arrived, so none of it was said. If the room still wants something from the employee, call look_it_up now with the question as it stands. Don't answer it yourself. Otherwise stay silent."
+        func prompted(_ r: [(answer: String, quietly: Bool)]) -> Bool { r.count == 1 && !r[0].quietly && r[0].answer == prompt }
+        func silent(_ r: [(answer: String, quietly: Bool)]) -> Bool { r.count == 1 && r[0].quietly && r[0].answer != prompt }
+
+        // R1 (fail-first): A pending, the room speaks, A lands. One response, WHEN_IDLE, with the re-ask text
+        // and none of A's words; A's length logged; a turn the model then takes itself is blocked with no
+        // second prompt; the model's re-ask B is sent, answered and played.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a1", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            _ = await until { !responses(m, "a1").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let a = responses(m, "a1")
+            let own = m.idleTurn("It shipped, I think.")
+            let blocked = m.entries("employee_speech_blocked").count
+            m.voice.emit(.lookUp(id: "b1", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { responses(m, "b1").count == 1 }
+            let played = m.idleTurn("Here is what I found.")
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let length = m.entries("lookup_answer_overtaken"), prompts = m.entries("lookup_reask_prompt")
+            let words = m.voice.lookUpResponses.contains { $0.answer.contains("private") && $0.id == "a1" }
+            let ok = prompted(a) && responses(m, "a1").count == 1 && !words && own == 0 && blocked == 1
+                && length.count == 1 && length[0].hasSuffix(" s: 21 characters") && prompts == ["slow: has M2 shipped?"]
+                && asked(m) == ["slow: has M2 shipped?", "When did M2 ship?"] && played == 4800
+                && m.entries("room_start").count == 1
+            report("R1 room speech overtakes the only answer: one re-ask prompt, then the re-ask plays", ok,
+                   "a1 \(a.map { ($0.quietly, $0.answer.prefix(30)) }), own turn \(own), blocked \(blocked), logged \(length), prompts \(prompts), asked \(asked(m)), played \(played)")
+        }
+
+        // R2: a newer call during the room speech supersedes A as before: no prompt for A, B plays.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a2", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.lookUp(id: "b2", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { responses(m, "b2").count == 1 }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let played = m.idleTurn("Here is what I found.")
+            let ok = silent(responses(m, "a2")) && responses(m, "b2").count == 1 && !responses(m, "b2")[0].quietly
+                && m.entries("lookup_reask_prompt").isEmpty && m.entries("lookup_superseded") == ["slow: has M2 shipped?"] && played == 4800
+            report("R2 a newer call supersedes as before, no prompt", ok, "a2 \(responses(m, "a2").map(\.quietly)), prompts \(m.entries("lookup_reask_prompt")), played \(played)")
+        }
+
+        // R3: the room speaks, then a hush: quiet, no prompt, nothing plays.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a3", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.session.hush(); _ = m.session.log
+            _ = await until { !responses(m, "a3").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let ok = silent(responses(m, "a3")) && m.entries("lookup_reask_prompt").isEmpty && m.idleTurn("It shipped.") == 0
+            report("R3 hush keeps the quiet response", ok, "a3 \(responses(m, "a3").map(\.quietly)), prompts \(m.entries("lookup_reask_prompt"))")
+        }
+
+        // R4: the room speaks, then the look-up runs out of time (a failure note): quiet, no prompt, no length.
+        do {
+            let m = try await meeting(limit: 0.3); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a4", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            _ = await until { !responses(m, "a4").isEmpty }
+            try await Task.sleep(nanoseconds: 600_000_000)
+            let ok = silent(responses(m, "a4")) && m.entries("lookup_reask_prompt").isEmpty && m.entries("lookup_answer_overtaken").isEmpty
+                && m.entries("employee_response_unavailable") == ["gave up waiting"]
+            report("R4 a failure keeps the quiet response", ok, "a4 \(responses(m, "a4").map(\.quietly)), unavailable \(m.entries("employee_response_unavailable"))")
+        }
+
+        // R5: the permit was lost to a note before the room spoke: the room's speech is not its cause; quiet, no prompt.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a5", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.session.tell("Keep it short"); _ = m.session.log
+            m.roomSpeaks()
+            _ = await until { !responses(m, "a5").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let ok = silent(responses(m, "a5")) && m.entries("lookup_reask_prompt").isEmpty && m.entries("lookup_answer_overtaken").count == 1
+            report("R5 a note's revoke keeps the quiet response", ok, "a5 \(responses(m, "a5").map(\.quietly)), prompts \(m.entries("lookup_reask_prompt"))")
+        }
+
+        // R5r: the room speaks, then the connection is resumed: the call is lost (stand#13), no response at all.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a5r", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.reconnected("fixture goAway")); _ = m.session.log
+            try await Task.sleep(nanoseconds: 900_000_000)
+            let ok = responses(m, "a5r").isEmpty && m.entries("lookup_reask_prompt").isEmpty && m.entries("lookup_answer_after_resume").count == 1
+            report("R5r a resume keeps no response", ok, "a5r \(responses(m, "a5r").count), prompts \(m.entries("lookup_reask_prompt"))")
+        }
+
+        // R6: sheet on: the prompt goes, and nothing from the sheet plays before the re-ask is answered.
+        // R6b: the same with the sheet withdrawn in the same window, as in the live run.
+        for withdraw in [false, true] {
+            let name = withdraw ? "R6b sheet withdrawn in the same window" : "R6 sheet on"
+            let m = try await meeting(sheet: true); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a6", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            if withdraw { m.employee.withdraw(); _ = m.session.log }
+            _ = await until { !responses(m, "a6").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let own = m.idleTurn("I work on the Larch release.")
+            m.voice.emit(.lookUp(id: "b6", question: "When did M2 ship?")); _ = m.session.log
+            _ = await until { responses(m, "b6").count == 1 }
+            let played = m.idleTurn("Here is what I found.")
+            let sheetTurns = m.entries("from_sheet").count
+            // With the sheet in force a turn of the model's own may play from it, as without a prompt; withdrawn, nothing does.
+            let ok = prompted(responses(m, "a6")) && played == 4800 && (withdraw ? own == 0 && sheetTurns == 0 : true)
+                && m.entries("lookup_reask_prompt").count == 1
+            report(name, ok, "a6 \(responses(m, "a6").map(\.quietly)), own turn \(own), played \(played), from_sheet \(sheetTurns)")
+        }
+        try check(failed.isEmpty, "overtaken (stand#18): \(failed.joined(separator: ", "))")
+    }
+
     /// One real StandSession for the withdraw cases (stand#9), on a scratch project folder.
     private final class SheetMeeting {
         let session: StandSession, employee: ProbeEmployee, voice = ProbeVoice()
@@ -568,6 +705,12 @@ enum SyntheticsProbe {
         }
         var log: [String: Int] { Dictionary(session.log.map { ($0.type, 1) }, uniquingKeysWith: +) }
         func entries(_ type: String) -> [String] { session.log.filter { $0.type == type }.map { $0.detail ?? "" } }
+        /// Someone in the room starts speaking: loud enough to be marked (0.33 s of a square wave).
+        func roomSpeaks() {
+            var loud = Data()
+            for i in 0..<8000 { var sample = Int16(i % 32 < 16 ? 8000 : -8000); withUnsafeBytes(of: &sample) { loud.append(contentsOf: $0) } }
+            session.hear(loud); _ = session.log
+        }
         /// One idle voice turn; returns the bytes it played.
         func idleTurn(_ words: String, bytes: Int = 4800) -> Int {
             let before = played.value
