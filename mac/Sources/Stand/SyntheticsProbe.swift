@@ -511,6 +511,20 @@ enum SyntheticsProbe {
             report("15 outstanding look-up", answered == pcm && idle == 0, "answer played \(answered), idle after \(idle)")
             m.close()
         }
+        // 16. A second sheet turn generated while the first still plays: both cut, both logged once.
+        for (name, disturb) in [("withdrawn", { (m: SheetMeeting) in m.employee.withdraw() }),
+                                ("interrupted", { (m: SheetMeeting) in m.voice.emit(.interrupted) })] {
+            let m = try await SheetMeeting(root: root, sheetSetting: true)
+            _ = m.idleTurn("I am Aster.", bytes: long)
+            m.voice.emit(.said("I work on Larch.")); m.voice.emit(.audio(Data(count: pcm))); _ = m.session.log
+            disturb(m); _ = m.session.log
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            let entries = m.entries("from_sheet").sorted()
+            let unplayed = Set(m.employee.spokenObservations.filter { !$0.played && $0.cutAt != nil }.map(\.text))
+            report("16 two turns queued, \(name)", entries == ["(cut off) I am Aster.", "(cut off) I work on Larch."]
+                   && unplayed == ["I am Aster.", "I work on Larch."], "from_sheet \(entries), passed back cut \(unplayed.sorted())")
+            m.close()
+        }
         try check(failed.isEmpty, "withdrawn sheet (failed: \(failed.joined(separator: ", ")))")
     }
 

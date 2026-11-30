@@ -3015,12 +3015,14 @@ public final class StandSession {
     }
 
     private func revokeEmployeeSpeech() {
-        let pending = employeeFragments.isEmpty ? employeePlaybackText : employeeFragments
-        let fromSheet = employeeFragments.isEmpty ? employeePlaybackFromSheet : employeeTurnFromSheet
-        if !pending.isEmpty {
-            (brain as? EmployeeBrain)?.observe(.spoken(pending, played: false, cutAt: now))
+        // An ended turn whose audio still plays, then the turn being generated (both can be
+        // queued at once): each reaches the employee as cut, and a sheet one is logged cut off.
+        let t = now
+        for (pending, fromSheet) in [(employeePlaybackText, employeePlaybackFromSheet),
+                                     (employeeFragments, employeeTurnFromSheet)] where !pending.isEmpty {
+            (brain as? EmployeeBrain)?.observe(.spoken(pending, played: false, cutAt: t))
+            if fromSheet { recordSheetTurn("(cut off) " + pending) }
         }
-        if fromSheet, !pending.isEmpty { recordSheetTurn("(cut off) " + pending) }
         employeeFragments = ""
         employeePlaybackText = ""
         employeePlaybackFromSheet = false
