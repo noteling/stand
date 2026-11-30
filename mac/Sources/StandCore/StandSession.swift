@@ -549,7 +549,7 @@ public final class StandSession {
     public init(root: URL, label: String, settings: Settings = Settings(),
                 brainFactory: (() throws -> Brain?)? = nil,
                 voiceFactory: ((@escaping (LiveEvent) -> Void) -> VoiceConnection)? = nil,
-                voiceKey: (() throws -> String)? = nil) {
+                voiceKey: (() throws -> String)? = nil, speaker: (() -> VerbatimSpeaker)? = nil) {
         self.root = root
         self.settings = settings
         self.brainFactory = brainFactory; self.voiceFactory = voiceFactory; self.voiceKey = voiceKey

@@ -66,6 +66,8 @@ public struct BrainSettings {
     /// as "en-US". The voice is told the meeting is in it, and the room's speech is transcribed
     /// with it as a hint and the employee's names as words to listen for (stand#6 rerun).
     public var syntheticsLanguage = ""
+    /// Stub: not read yet.
+    public var syntheticsVerbatim = false
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
     /// A file of MCP servers for the brain, in Claude Code's own format ({"mcpServers": {…}}),
