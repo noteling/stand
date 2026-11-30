@@ -91,6 +91,40 @@ public struct Hearing: Equatable, Sendable {
     }
 }
 
+/// One WebSocket connection as GeminiLive uses it. A probe can put a scripted server in
+/// its place (stand#13); the app always uses URLSession's.
+@_spi(Probe) public protocol LiveSocket: AnyObject {
+    func resume()
+    func send(_ text: String)
+    func receive(_ completion: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func cancel(with code: URLSessionWebSocketTask.CloseCode, reason: Data?)
+    var closeReason: Data? { get }
+}
+
+/// Makes the connections. The app's is `URLSessionLiveTransport`.
+@_spi(Probe) public protocol LiveTransport {
+    func socket(for url: URL) -> LiveSocket
+}
+
+final class URLSessionLiveTransport: LiveTransport {
+    private let urlSession = URLSession(configuration: .default)
+    func socket(for url: URL) -> LiveSocket {
+        let task = urlSession.webSocketTask(with: url)
+        task.maximumMessageSize = 32 * 1024 * 1024
+        return URLSessionLiveSocket(task)
+    }
+}
+
+final class URLSessionLiveSocket: LiveSocket {
+    private let task: URLSessionWebSocketTask
+    init(_ task: URLSessionWebSocketTask) { self.task = task }
+    func resume() { task.resume() }
+    func send(_ text: String) { task.send(.string(text)) { _ in } }
+    func receive(_ completion: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) { task.receive(completionHandler: completion) }
+    func cancel(with code: URLSessionWebSocketTask.CloseCode, reason: Data?) { task.cancel(with: code, reason: reason) }
+    var closeReason: Data? { task.closeReason }
+}
+
 public final class GeminiLive: VoiceConnection {
     public static let microphoneRate = 16_000.0
     public static let speechRate = 24_000.0
@@ -101,12 +135,12 @@ public final class GeminiLive: VoiceConnection {
     static let showPageTool = "show_page"
     static let scrollPageTool = "scroll_page"
 
-    private let urlSession = URLSession(configuration: .default)
+    private let transport: LiveTransport
     private let onEvent: (LiveEvent) -> Void
     private let lock = NSLock()
 
     // Guarded by `lock`.
-    private var current: URLSessionWebSocketTask?
+    private var current: LiveSocket?
     private var retired = Set<ObjectIdentifier>()
     private var waitingForSetup = [ObjectIdentifier: CheckedContinuation<Void, Error>]()
     private var resumeHandle: String?
@@ -119,6 +153,13 @@ public final class GeminiLive: VoiceConnection {
 
     public init(onEvent: @escaping (LiveEvent) -> Void) {
         self.onEvent = onEvent
+        self.transport = URLSessionLiveTransport()
+    }
+
+    /// For probes only: connections come from `transport` instead of URLSession.
+    @_spi(Probe) public init(onEvent: @escaping (LiveEvent) -> Void, transport: LiveTransport) {
+        self.onEvent = onEvent
+        self.transport = transport
     }
 
     /// The two refusals a person can do something about, in words that say what. The
@@ -335,7 +376,7 @@ public final class GeminiLive: VoiceConnection {
     }
 
     public func close() {
-        let task = lock.withLock { () -> URLSessionWebSocketTask? in
+        let task = lock.withLock { () -> LiveSocket? in
             closed = true
             return current
         }
@@ -345,9 +386,8 @@ public final class GeminiLive: VoiceConnection {
     // MARK: Connections
 
     /// Opens a connection and returns once the server has accepted the setup.
-    private func open(resuming handle: String?) async throws -> URLSessionWebSocketTask {
-        let task = urlSession.webSocketTask(with: url)
-        task.maximumMessageSize = 32 * 1024 * 1024
+    private func open(resuming handle: String?) async throws -> LiveSocket {
+        let task = transport.socket(for: url)
         task.resume()
         var setup = self.setup
         setup["sessionResumption"] = handle.map { ["handle": $0] } ?? [String: Any]()
@@ -370,7 +410,7 @@ public final class GeminiLive: VoiceConnection {
         Task {
             do {
                 let fresh = try await open(resuming: handle)
-                let (old, midUtterance) = lock.withLock { () -> (URLSessionWebSocketTask?, Bool) in
+                let (old, midUtterance) = lock.withLock { () -> (LiveSocket?, Bool) in
                     let old = current
                     if let old { retired.insert(ObjectIdentifier(old)) }
                     current = fresh
@@ -394,14 +434,14 @@ public final class GeminiLive: VoiceConnection {
         }
     }
 
-    private func send(_ message: [String: Any], on task: URLSessionWebSocketTask? = nil) {
+    private func send(_ message: [String: Any], on task: LiveSocket? = nil) {
         guard let task = task ?? lock.withLock({ current }),
               let data = try? JSONSerialization.data(withJSONObject: message),
               let text = String(data: data, encoding: .utf8) else { return }
-        task.send(.string(text)) { _ in }
+        task.send(text)
     }
 
-    private func receive(on task: URLSessionWebSocketTask) {
+    private func receive(on task: LiveSocket) {
         task.receive { [weak self] result in
             guard let self else { return }
             switch result {
@@ -420,7 +460,7 @@ public final class GeminiLive: VoiceConnection {
         }
     }
 
-    private func ended(_ task: URLSessionWebSocketTask, _ reason: String) {
+    private func ended(_ task: LiveSocket, _ reason: String) {
         enum Outcome { case ignore, failedToStart(CheckedContinuation<Void, Error>), tryResume, closed }
         let outcome = lock.withLock { () -> Outcome in
             let id = ObjectIdentifier(task)
@@ -440,7 +480,7 @@ public final class GeminiLive: VoiceConnection {
         }
     }
 
-    private func handle(_ data: Data, from task: URLSessionWebSocketTask) {
+    private func handle(_ data: Data, from task: LiveSocket) {
         guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let id = ObjectIdentifier(task)
 
