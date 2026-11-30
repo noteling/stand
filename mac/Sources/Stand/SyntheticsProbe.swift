@@ -817,7 +817,7 @@ enum SyntheticsProbe {
 
         // 5-. Real sessions.
         func session(employee: ProbeEmployee?, settingsJSON: String?, speaker: ProbeSpeaker, made: Counter)
-            async throws -> (StandSession, ProbeVoice, Counter, URL) {
+            async throws -> (StandSession, ProbeVoice, Counter, URL, Counter) {
             let manager = FileManager.default
             let scratch = manager.temporaryDirectory.appendingPathComponent("stand-verbatim-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -833,9 +833,11 @@ enum SyntheticsProbe {
             let session = StandSession(root: scratch, label: "verbatim-check", settings: settings,
                                        brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
                                        voiceKey: { "fixture-no-provider-call" }, speaker: { made.add(1); return speaker })
+            let flushed = Counter()
             session.onSpeech = { played.add($0.count) }
+            session.onFlush = { flushed.add(1) }
             try await session.open()
-            return (session, voice, played, scratch)
+            return (session, voice, played, scratch, flushed)
         }
         let onJSON = "{\"syntheticsVerbatim\": true}"
         func types(_ s: StandSession) -> [String] { s.log.map(\.type) }
@@ -843,7 +845,7 @@ enum SyntheticsProbe {
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
             employee.replyText = plain
-            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q1", question: "When did M2 ship?"))
             try await wait("answer") { voice.responseCount > 0 }
@@ -877,12 +879,13 @@ enum SyntheticsProbe {
         for stop in ["hush", "interrupted", "note", "finish"] {
           do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
-            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, played, scratch, flushed) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
             try await wait("answer") { speaker.requests.count == 1 }
             let long = Data(count: 480_000) // ten seconds: still playing when it is stopped
             speaker.send(long); _ = s.log
+            let flushesBefore = flushed.value
             switch stop {
             case "hush": s.hush()
             case "interrupted": voice.emit(.interrupted)
@@ -893,16 +896,16 @@ enum SyntheticsProbe {
             let cancelled = speaker.stream?.cancelled == true
             speaker.send(pcm); speaker.end(); _ = s.log
             let told = employee.spokenObservations.filter { $0.text == "I am Aster, the engineer." }
-            report("7 \(stop) stops it", cancelled && played.value == long.count && told.count == 1 && told.first?.played == false
+            report("7 \(stop) stops it", cancelled && played.value == long.count && flushed.value > flushesBefore && told.count == 1 && told.first?.played == false
                    && s.log.contains { $0.type == "verbatim_cut" } && !s.log.contains { $0.type == "verbatim_played" },
-                   "cancelled \(cancelled), late audio played \(played.value - long.count), employee told \(told.map(\.played))")
+                   "cancelled \(cancelled), flushed \(flushed.value > flushesBefore), late audio played \(played.value - long.count), employee told \(told.map(\.played))")
             if stop != "finish" { s.closeAndWait(reason: "fixture finished") }
           } catch { report("7 \(stop) stops it", false, "\(error)") }
         }
         // 11. Speech fails before its first sound: nothing is said, it is logged, the employee is told.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
-            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
             try await wait("answer") { speaker.requests.count == 1 }
@@ -917,7 +920,7 @@ enum SyntheticsProbe {
         // 12. A replaced voice connection doesn't stop it.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
-            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
             try await wait("answer") { speaker.requests.count == 1 }
@@ -928,7 +931,7 @@ enum SyntheticsProbe {
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
             employee.replyText = marked
-            let (s, voice, _, scratch) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, _, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q", question: "M2?"))
             try await wait("answer") { speaker.requests.count == 1 }
@@ -937,7 +940,7 @@ enum SyntheticsProbe {
         // 14. Setting off: the voice model says the answer, as today; no speech is made.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
-            let (s, voice, played, scratch) = try await session(employee: employee, settingsJSON: nil, speaker: speaker, made: made)
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: nil, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
             try await wait("answer") { voice.responseCount > 0 }
@@ -949,7 +952,7 @@ enum SyntheticsProbe {
         // 15. Ordinary Stand with the setting on: unchanged.
         do {
             let speaker = ProbeSpeaker(), made = Counter()
-            let (s, voice, played, scratch) = try await session(employee: nil, settingsJSON: onJSON, speaker: speaker, made: made)
+            let (s, voice, played, scratch, _) = try await session(employee: nil, settingsJSON: onJSON, speaker: speaker, made: made)
             defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
             voice.emit(.said("I am Stand.")); voice.emit(.audio(pcm)); _ = s.log
             report("15 ordinary Stand", made.value == 0 && played.value == pcm.count && !s.log.contains { $0.type == "synthetics_verbatim" }, "")
