@@ -29,9 +29,9 @@ def main():
     env.update(PYTHONPATH=str(source), STAND_PROJECT_ROOT=str(root),
                ANTHROPIC_API_KEY="fixture-not-a-real-key", OPENAI_API_KEY="fixture-not-a-real-key")
 
-    def run(command, **kwargs):
+    def run(command, timeout=30, **kwargs):
         result = subprocess.run([str(x) for x in command], env=env, cwd=str(root),
-                                capture_output=True, text=True, timeout=30, **kwargs)
+                                capture_output=True, text=True, timeout=timeout, **kwargs)
         if result.returncode:
             raise RuntimeError("Command failed: %s\n%s\n%s" % (command[0], result.stdout, result.stderr))
         return result
@@ -65,9 +65,10 @@ for raw in sys.stdin:
         (home / "runtime.state.json").write_text(json.dumps(state))
         probe = [binary, "--probe", "synthetics", "--floor-python", sys.executable,
                  "--floor-home", home, "--floor-key", key, "--fixture-python", sys.executable]
-        print(run(probe + ["--expect-refused"]).stdout, end="")
+        # The probe runs every in-process check before the Floor step (~40 s at stand#17).
+        print(run(probe + ["--expect-refused"], timeout=180).stdout, end="")
         (home / "floor.json").write_text('{"enabled": true}\n')
-        print(run(probe).stdout, end="")
+        print(run(probe, timeout=180).stdout, end="")
         # Wait for Floor's normal end, model stop, wrap feed and idle-hold release.
         inspect = '''import json,sys
 from pathlib import Path
