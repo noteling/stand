@@ -51,6 +51,16 @@ hush, failure or completed response invalidates it. A completed tool-call genera
 employee is still thinking does not invalidate the pending request. Timeouts do not produce a
 spoken fallback. Losing the employee connection ends the voice session.
 
+A `look_it_up` that arrives while the employee is still answering another one is not turned away
+(stand#18). The newest question wins: the one under way is superseded, its call answered quietly at
+once and its answer dropped when it lands (logged by length only, the permit left alone), and the new
+question holds the permit and waits, unsent, until the employee's call returns, so Floor never has two
+asks from Stand at once. A third replaces the waiting one. A waiting question is dropped unsent, with
+one quiet answer to its call, if its own limit runs out (nothing is given up), if its human hushes
+Stand, or, with no answer, if the connection is resumed. Every call is logged `lookup_call` with its id
+as it arrives, in every mode; then `lookup_superseded`, `lookup_replaced`, `lookup_sent`,
+`lookup_answer_superseded`, `lookup_waiting_expired` or `lookup_dropped_hush` say what became of it.
+
 ### Opt-in meeting sheet (trial)
 
 `brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)

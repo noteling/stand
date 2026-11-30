@@ -483,7 +483,15 @@ public final class StandSession {
         /// The connection was resumed while this was outstanding (stand#13). The resumed
         /// conversation never saw the call, so its answer can't go back as a tool response.
         var lostOnResume = false
+        /// stand#18: a newer question replaced this one while the brain was at work on it. Its call
+        /// was answered at once; its answer is dropped when it lands.
+        var superseded = false
+        /// stand#18: not sent yet. The employee answers one question at a time, so the newest
+        /// question waits for the one under way.
+        var waiting = false
     }
+    /// The look-up the employee is at work on (employee mode), until its brain call returns.
+    private var brainBusyWith: String?
     private var brainActiveAt: Double? // when the brain last reached for something
     private var lookUps = [String: LookUp]() // questions the brain has not answered yet
     private var asks = [String: CheckedContinuation<Bool, Never>]() // the brain's questions to Stand's human
@@ -1808,7 +1816,15 @@ public final class StandSession {
         queue.async {
             guard self.isOpen, !self.isClosed else { return }
             self.hushed = true
-            if self.employeeMode { self.revokeEmployeeSpeech() }
+            if self.employeeMode {
+                self.revokeEmployeeSpeech()
+                // A question still waiting is not sent: the room asked for quiet (stand#18).
+                for (id, lookUp) in self.lookUps where lookUp.waiting {
+                    self.lookUps[id] = nil
+                    self.live?.respond(lookUp: id, answer: Self.noEmployeeResponse, quietly: true)
+                    self.record("lookup_dropped_hush", detail: "\(lookUp.question.count) characters")
+                }
+            }
             self.hushedAt = self.now
             self.held = nil
             self.cutSpeech(at: self.now)
@@ -1970,6 +1986,8 @@ public final class StandSession {
             for (id, lookUp) in lookUps.sorted(by: { $0.value.asked < $1.value.asked }) where !lookUp.lostOnResume {
                 lookUps[id]?.lostOnResume = true
                 record("lookup_lost_on_resume", detail: lookUp.question)
+                // One still waiting was never sent, so no answer will come for it (stand#18).
+                if lookUp.waiting { lookUps[id] = nil }
             }
             turnOpenSince = nil
             releaseStart(why: "the connection was replaced")
@@ -1983,35 +2001,69 @@ public final class StandSession {
         }
     }
 
+    /// What the voice model is told, quietly, for an employee look-up that will get no answer.
+    private static let noEmployeeResponse = "No current employee response. Stay silent; a new opportunity needs a new request."
+    /// What it is told for a look-up a newer one replaced (stand#18).
+    private static let replacedResponse = "Replaced by your newer question. Stay silent; its answer comes in the response to that one."
+
     /// Stand asked its brain something. The answer goes back to the voice model as the
     /// point to make; Stand says it in its own words.
     private func lookUp(id: String, question: String) {
+        // Every call, logged as it arrives and before anything can turn it away (stand#18).
+        record("lookup_call", detail: "\(id): \(question)")
+        var waits = false
         if employeeMode {
             revokeEmployeeSpeech()
-            guard lookUps.isEmpty else {
-                live?.respond(lookUp: id, answer: "No response is available yet. Stay silent.", quietly: true)
-                return
+            // stand#18: the newest question wins. The employee answers one at a time, so while it is at
+            // work the new question waits; the one under way is superseded and a waiting one replaced.
+            // Each replaced call is answered once, quietly, now.
+            for (old, lookUp) in lookUps.sorted(by: { $0.value.asked < $1.value.asked }) where !lookUp.lostOnResume && !lookUp.superseded {
+                if lookUp.waiting {
+                    lookUps[old] = nil
+                    record("lookup_replaced", detail: lookUp.question)
+                } else {
+                    lookUps[old]?.superseded = true
+                    lookUps[old]?.told = true
+                    record("lookup_superseded", detail: lookUp.question)
+                }
+                live?.respond(lookUp: old, answer: Self.replacedResponse, quietly: true)
             }
+            waits = brainBusyWith != nil
             employeeGate.request(id)
         }
         // "Let me check that" is short enough to pass for a stray word. It is not one: play it.
         if let reply = held, reply.opening { releaseHeld() }
         record("lookup", detail: question)
         onUpdate?(.lookingUp(question))
-        guard let brain else {
+        guard brain != nil else {
             live?.respond(lookUp: id, answer: "NOT FOUND. There is nothing to look this up in.")
             return
         }
         let asked = now
-        lookUps[id] = LookUp(asked: asked, question: question)
+        lookUps[id] = LookUp(asked: asked, question: question, waiting: waits)
         // Nobody in a meeting waits long in silence for a fact. After a few seconds Stand
         // says it is taking a moment and carries on; the answer follows when it comes.
         queue.asyncAfter(deadline: .now() + settings.lookUpPatience) { [weak self] in self?.stillLooking(id) }
         queue.asyncAfter(deadline: .now() + settings.lookUpLimit) { [weak self] in
-            guard let self, self.lookUps[id] != nil else { return }
+            guard let self, let lookUp = self.lookUps[id] else { return }
+            if lookUp.waiting {
+                // Never sent, so nothing to give up: the brain is still at work on another question.
+                self.lookUps[id] = nil
+                self.live?.respond(lookUp: id, answer: Self.noEmployeeResponse, quietly: true)
+                self.record("lookup_waiting_expired", detail: lookUp.question)
+                return
+            }
             self.brain?.giveUp()
             self.answerLookUp(id, "NOT FOUND. It took too long to find.", asked: asked, note: "gave up waiting")
         }
+        if !waits { send(id) }
+    }
+
+    /// The question goes to the brain. In employee mode the next waiting one follows when this call returns.
+    private func send(_ id: String) {
+        guard let brain, let lookUp = lookUps[id] else { return }
+        let question = lookUp.question, asked = lookUp.asked
+        if employeeMode { brainBusyWith = id }
         // The brain that answers is not the one that follows the meeting, so the thread goes with the question.
         let thread = (sheet?.soFar).flatMap { $0.isEmpty ? nil : "\n\nThe thread of the meeting so far, for when the question is about the meeting itself: \($0)" } ?? ""
         let queue = self.queue
@@ -2023,8 +2075,21 @@ public final class StandSession {
             } catch {
                 note = "failed: \(error)" // for the log, not for Stand to read out
             }
-            queue.async { [answer, note] in self?.answerLookUp(id, answer, asked: asked, note: note) }
+            queue.async { [answer, note] in
+                self?.answerLookUp(id, answer, asked: asked, note: note)
+                self?.brainReturned(id)
+            }
         }
+    }
+
+    /// The brain's call for `id` returned (answered, failed or given up): a waiting question goes now.
+    private func brainReturned(_ id: String) {
+        guard brainBusyWith == id else { return }
+        brainBusyWith = nil
+        guard !isClosed, let (next, lookUp) = lookUps.first(where: { $0.value.waiting }) else { return }
+        lookUps[next]?.waiting = false
+        record("lookup_sent", detail: String(format: "after %.1f s: %@", now - lookUp.asked, lookUp.question))
+        send(next)
     }
 
     /// The brain is taking longer than a pause in a conversation. Stand's tool call is
@@ -2053,11 +2118,17 @@ public final class StandSession {
             record("lookup_answer_after_resume", detail: String(format: "%.1f s: %d characters%@", now - asked, answer.count, note.map { " (\($0))" } ?? ""))
             return
         }
+        if lookUp.superseded {
+            // stand#18: its call was answered when a newer question replaced it. Dropped, with no tool
+            // response and no change to the gate, whose permit is the newer question's now.
+            record("lookup_answer_superseded", detail: String(format: "%.1f s: %d characters%@", now - asked, answer.count, note.map { " (\($0))" } ?? ""))
+            return
+        }
         if employeeMode {
             let hushedSince = hushedAt.map { $0 > asked } ?? false
             guard note == nil, !hushedSince, employeeGate.authorize(id) else {
                 employeeGate.revoke()
-                live?.respond(lookUp: id, answer: "No current employee response. Stay silent; a new opportunity needs a new request.", quietly: true)
+                live?.respond(lookUp: id, answer: Self.noEmployeeResponse, quietly: true)
                 record("employee_response_unavailable", detail: note ?? "overtaken")
                 return
             }
