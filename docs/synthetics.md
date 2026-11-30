@@ -105,9 +105,38 @@ is in the API's schema, but language selection is documented only for the transc
 model may refuse it, ignore it, or honour it. Meeting terms (a project called M2) aren't given: Stand has
 no source for them, and a list made for a test would only make the test pass.
 
-The voice may deliver the employee's response naturally, without adding claims or promises. The
-playback gate checks provenance and lifecycle; it cannot prove semantic fidelity inside a permitted
-turn. Live voice paraphrasing, ASR accuracy and real audio need their own evaluation. Durable promises
+### Answers played as written (opt-in)
+
+`brain.json` `"syntheticsVerbatim": true` (off by default; anything but `true` is off) makes the room hear
+the employee's answer exactly as it wrote it. Only an employee's voice uses it; ordinary Stand, and an
+employee's voice without it, send the same instructions and play the same turns as before.
+
+With it, an answered `look_it_up` goes back to the voice model `SILENT`: it learns the answer and is
+not asked to say anything. The answer is spoken instead by Gemini's text-to-speech model
+(`gemini-3.8-flash-tts`, streamed, in the session's voice: the live and speech models share voice names)
+and played through the same path as the voice's own speech. Stand takes out only Markdown symbols
+(headings, bullets, quote marks, `**`, `*`, `` ` ``, and a link's address); it never shortens, reorders
+or rewords. The voice's instructions have their relay sentence ("voice only that response, briefly and
+naturally…") replaced by `prompts/synthetics-voice-verbatim.md`, which tells it the response is played
+directly and must not be repeated or paraphrased. From the answer until the last of the speech has been
+heard, nothing the voice model says itself is played; the permit the answer gave is spent on the speech.
+
+Hush, the voice model's interruption, someone starting to speak, a panel note, a new look-up and the end
+of the meeting stop the speech at once: what had not sounded is dropped (`verbatim_cut`), and the
+employee is told its words were cut, with the time. A replaced voice connection doesn't stop it. If the
+speech fails before its first sound, nothing is said in its place (`verbatim_failed`) and the employee
+is told it wasn't spoken. The run logs `synthetics_verbatim` at the start, then for each answer
+`verbatim` (the text sent), `verbatim_start` (seconds from the answer to the first sound) and
+`verbatim_played`. Sheet turns are unchanged: the voice model says them itself.
+
+What the speech service does with this is known only from live runs: whether it accepts the request
+with Stand's key, how long the first sound takes, how close its voice is to the live one, and how it
+pronounces names. The streamed reply's framing (`data:` lines carrying `step.delta` audio events) is
+taken from the documentation's SDK examples, not from a recorded reply.
+
+Without `syntheticsVerbatim` the voice may deliver the employee's response naturally, without adding
+claims or promises. The playback gate checks provenance and lifecycle; it cannot prove semantic fidelity
+inside a permitted turn. Live voice paraphrasing, ASR accuracy and real audio need their own evaluation. Durable promises
 still pass Synthetics' `floor_accept` checks; voice output alone does not create employee work.
 
 ## What is retained

@@ -1,0 +1,1 @@
+If the employee answers, its response is played to the room directly, in your voice, exactly as it was written: do not say it again, repeat any part of it, paraphrase it or add to it, and say nothing more about it.
