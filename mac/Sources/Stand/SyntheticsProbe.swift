@@ -864,7 +864,7 @@ enum SyntheticsProbe {
             let afterFirst = played.value
             voice.emit(.said("M2 actually shipped.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
             let duringSpeech = played.value
-            speaker.send(pcm); speaker.end(); _ = s.log
+            speaker.send(pcm); speaker.end(); speaker.send(pcm); _ = s.log // the last after the end: never played
             try await wait("played as written") { employee.spokenObservations.contains { $0.text == plain && $0.played } }
             voice.emit(.audio(pcm)); _ = s.log
             report("6 only the speech plays", beforeSpeech == 0 && afterFirst == pcm.count && duringSpeech == pcm.count && played.value == 2 * pcm.count
@@ -937,6 +937,38 @@ enum SyntheticsProbe {
             try await wait("answer") { speaker.requests.count == 1 }
             report("13 markdown", speaker.requests.first?.text == spokenMarked && voice.lookUpResponses.last?.answer == marked, "")
         } catch { report("13 markdown", false, "\(error)") }
+        // 16. A sheet in force doesn't let the voice model speak over the answer; after it, sheet turns are as before.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: "{\"syntheticsVerbatim\": true, \"syntheticsSheet\": true}",
+                                                                   speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            speaker.send(pcm); _ = s.log
+            voice.emit(.said("Something from the sheet.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
+            let during = played.value
+            speaker.end()
+            try await wait("played") { s.log.contains { $0.type == "verbatim_played" } }
+            voice.emit(.said("Something from the sheet.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete); _ = s.log
+            report("16 sheet turn waits for the speech", s.log.contains { $0.type == "synthetics_sheet" && ($0.detail ?? "").hasSuffix("characters") }
+                   && during == pcm.count && played.value == 2 * pcm.count, "during \(during), after \(played.value)")
+        } catch { report("16 sheet", false, "\(error)") }
+        // 17. A stopped answer's late audio never plays inside the next one.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q1", question: "Introduce yourself"))
+            try await wait("first answer") { speaker.requests.count == 1 }
+            s.tell("Stop there"); _ = s.log
+            voice.emit(.lookUp(id: "q2", question: "Introduce yourself again"))
+            try await wait("second answer") { speaker.requests.count == 2 }
+            speaker.send(pcm, to: 0); _ = s.log
+            let stale = played.value
+            speaker.send(pcm, to: 1); _ = s.log
+            report("17 stale audio", stale == 0 && played.value == pcm.count, "stale played \(stale), current \(played.value)")
+        } catch { report("17 stale audio", false, "\(error)") }
         // 14. Setting off: the voice model says the answer, as today; no speech is made.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
@@ -1208,20 +1240,22 @@ for raw in sys.stdin:
         }
         private let lock = NSLock()
         private var asked: [(text: String, voice: String, key: String)] = []
-        private var onAudio: ((Data) -> Void)?
-        private var onEnd: ((String?) -> Void)?
+        private var handlers: [(audio: (Data) -> Void, end: (String?) -> Void)] = []
         private(set) var stream: Stream?
         var requests: [(text: String, voice: String, key: String)] { lock.lock(); defer { lock.unlock() }; return asked }
         func speak(_ text: String, voice: String, apiKey: String,
                    onAudio: @escaping (Data) -> Void, onEnd: @escaping (String?) -> Void) -> VerbatimStream {
             lock.lock(); defer { lock.unlock() }
-            asked.append((text, voice, apiKey)); self.onAudio = onAudio; self.onEnd = onEnd
+            asked.append((text, voice, apiKey)); handlers.append((onAudio, onEnd))
             let stream = Stream(); self.stream = stream
             return stream
         }
         /// Sent even after a cancel, as a late chunk on the wire would be: the session must drop it.
-        func send(_ pcm: Data) { lock.lock(); let call = onAudio; lock.unlock(); call?(pcm) }
-        func end(_ problem: String? = nil) { lock.lock(); let call = onEnd; lock.unlock(); call?(problem) }
+        /// To the latest stream, or to an earlier one by its number.
+        func send(_ pcm: Data, to index: Int? = nil) {
+            lock.lock(); let call = index.map { handlers[$0] } ?? handlers.last; lock.unlock(); call?.audio(pcm)
+        }
+        func end(_ problem: String? = nil) { lock.lock(); let call = handlers.last; lock.unlock(); call?.end(problem) }
     }
 
     private final class ProbeVoice: VoiceConnection {
