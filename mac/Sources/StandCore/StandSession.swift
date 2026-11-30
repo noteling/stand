@@ -328,6 +328,8 @@ public final class StandSession {
     private var sheetWithdrawn = false
     private var sheetTurns = 0
     private var sheetWithdrawnText = ""
+    /// stand#9 F1: the sheet request is sent and not yet answered (touched only on `queue`).
+    private var sheetAskOutstanding = false
     public static let sheetLimit = 1500
     /// The employee's sheet as written, or nil: NONE, empty or too long means no sheet.
     public static func acceptedSheet(_ text: String) -> String? {
@@ -673,16 +675,26 @@ public final class StandSession {
             onUpdate?(.brainBusy("the employee is writing its meeting sheet"))
             let asked = now
             sheetWithdrawnText = try Project.read("prompts/synthetics-sheet-withdrawn.txt", root: root)
+            // The gate is queue state: a withdrawal that comes while the request is outstanding
+            // (or in the same read as its answer) is latched there, and the answer installs no sheet.
+            queue.sync { sheetAskOutstanding = true }
             let said = await Self.within(settings.sheetSeconds) { try? await employee.answer(ask, purpose: "sheet") }
+            var written: String?
             if case .some(.some(let text)) = said {
-                sheet = Self.acceptedSheet(text)
-                sheetNote = sheet == nil ? "none: the employee wrote NONE, nothing, or more than \(Self.sheetLimit) characters"
-                    : String(format: "%.1f s, %d characters", now - asked, sheet!.count)
+                written = Self.acceptedSheet(text)
+                sheetNote = written == nil ? "none: the employee wrote NONE, nothing, or more than \(Self.sheetLimit) characters"
+                    : String(format: "%.1f s, %d characters", now - asked, written!.count)
             } else {
                 if said == nil { employee.giveUp() }
                 sheetNote = String(format: "none: no sheet after %.0f s", settings.sheetSeconds)
             }
-            employeeGate = EmployeeSpeechGate(sheet: sheet != nil)
+            let withdrawnFirst = queue.sync { () -> Bool in
+                sheetAskOutstanding = false
+                employeeGate = EmployeeSpeechGate(sheet: written != nil && !sheetWithdrawn)
+                return sheetWithdrawn
+            }
+            if withdrawnFirst, written != nil { sheetNote = "none: withdrawn before the sheet was in force" }
+            sheet = withdrawnFirst ? nil : written
         }
         var prompterProblem: String?
         if let prompterStarting {
@@ -2995,6 +3007,12 @@ public final class StandSession {
     private func withdrawSheet(forThisMeeting: Bool) {
         guard forThisMeeting else {
             record("synthetics_sheet", detail: "withdrawn: ignored, another meeting")
+            return
+        }
+        if sheetAskOutstanding, !sheetWithdrawn {
+            // Latched: the answer, whenever it comes, installs no sheet.
+            sheetWithdrawn = true
+            record("synthetics_sheet", detail: "withdrawn before the sheet was in force")
             return
         }
         guard employeeMode, employeeGate.sheet else {

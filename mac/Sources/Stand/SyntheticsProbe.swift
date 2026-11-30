@@ -502,16 +502,32 @@ enum SyntheticsProbe {
                    "informs \(told), log \(logged)")
             m.close()
         }
-        // 17. A withdrawal before the sheet ask is answered: no sheet in force yet, so it is logged
-        // and does nothing; the sheet that then arrives is in force as usual.
+        // 17. A withdrawal before the sheet ask is answered is latched: the answer that then
+        // arrives installs no sheet, so no sheet turn plays and the voice never gets the sheet.
         do {
             let employee = { (e: ProbeEmployee) in e.withdrawWhileWritingSheet = true }
             let m = try await SheetMeeting(root: root, sheetSetting: true, prepare: employee)
             _ = m.session.log
+            let logged = m.entries("synthetics_sheet")
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("17 before the sheet is answered: no sheet", !m.session.closed
+                   && logged == ["withdrawn before the sheet was in force", "none: withdrawn before the sheet was in force"]
+                   && bytes == 0 && m.entries("from_sheet").isEmpty
+                   && !m.voice.instructions.contains("# The employee's sheet")
+                   && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+                   "closed \(m.session.closed), log \(logged), sheet turn played \(bytes)")
+            m.close()
+        }
+        // 21. Back to back: the withdrawal comes in the same read as the sheet's answer, before
+        // open() has taken the answer in. Either way round, no sheet turn may play.
+        do {
+            let employee = { (e: ProbeEmployee) in e.withdrawWithSheetAnswer = true }
+            let m = try await SheetMeeting(root: root, sheetSetting: true, prepare: employee)
+            _ = m.session.log
             let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
             let bytes = m.idleTurn("I am Aster, the engineer.")
-            report("17 before the sheet is answered", !m.session.closed && logged == ["withdrawn: ignored, no sheet in force"] && bytes > 0
-                   && m.voice.informs.filter { $0 == withdrawnText }.isEmpty,
+            let safeLog = logged == ["withdrawn before the sheet was in force"] || logged == ["withdrawn after 0 sheet turns"]
+            report("21 back to back: no sheet", !m.session.closed && safeLog && bytes == 0 && m.entries("from_sheet").isEmpty,
                    "closed \(m.session.closed), log \(logged), sheet turn played \(bytes)")
             m.close()
         }
@@ -744,6 +760,8 @@ for raw in sys.stdin:
         func withdraw(forThisMeeting: Bool = true) { onSheetWithdrawn?(forThisMeeting) }
         /// Withdraws while the sheet request is still unanswered, then answers it.
         var withdrawWhileWritingSheet = false
+        /// Withdraws as the sheet answer is handed back, as one Floor read with both lines does.
+        var withdrawWithSheetAnswer = false
         var spokenObservations: [(text: String, played: Bool, cutAt: Double?)] { lock.lock(); defer { lock.unlock() }; return spoken }
         var answering: Bool { lock.lock(); defer { lock.unlock() }; return inFlight > 0 }
         func observe(_ observation: MeetingObservation) {
@@ -760,6 +778,10 @@ for raw in sys.stdin:
             if purpose == "sheet", withdrawWhileWritingSheet {
                 onSheetWithdrawn?(true)
                 try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if purpose == "sheet", withdrawWithSheetAnswer {
+                defer { onSheetWithdrawn?(true) }
+                return sheetText ?? "I am Aster, the engineer."
             }
             if purpose == "sheet", let sheetText { return sheetText }
             return try await reply(question)
