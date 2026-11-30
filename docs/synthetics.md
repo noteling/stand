@@ -45,11 +45,25 @@ introduction or a simple answer. This call is explicitly blocking. The
 [provider protocol](https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/content.proto)
 defines `BLOCKING` as waiting for the function response; the application also gates playback itself.
 
-Only a matching current employee response permits one voice turn. Audio and speech text generated
-without that permit are withheld. A new request, interruption, reconnection, panel correction,
+With the default settings, only a matching current employee response permits one voice turn. Audio
+and speech text generated without that permit are withheld. A new request, interruption, reconnection, panel correction,
 hush, failure or completed response invalidates it. A completed tool-call generation while the
 employee is still thinking does not invalidate the pending request. Timeouts do not produce a
 spoken fallback. Losing the employee connection ends the voice session.
+
+### Opt-in meeting sheet (trial)
+
+`brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)
+asks the employee, before the voice connects, for a short sheet of stable facts it is willing to have
+spoken without a re-check (`prompts/synthetics-sheet-request.txt`; NONE means no sheet). Stand waits
+up to 45 s for it and goes on without a sheet if none comes; a sheet longer than 1500 characters, or
+one that starts with NONE or NOT FOUND, is dropped. With a sheet, the guarantee above changes in one
+way: a voice turn may also play while no look-up is outstanding, that is, while the employee is not
+answering anything. The code does not check what such a turn says or when it is said; only the voice
+instructions (`prompts/synthetics-voice-sheet.md`) keep it to the sheet and send commitments,
+agreements and opinions through `look_it_up`. Every such turn is logged `from_sheet` (cut-off turns
+too) and passed to the employee as spoken, so off-sheet lines can be counted. The sheet is written once
+before the meeting and can't be withdrawn or replaced during it.
 
 The voice may deliver the employee's response naturally, without adding claims or promises. The
 playback gate checks provenance and lifecycle; it cannot prove semantic fidelity inside a permitted

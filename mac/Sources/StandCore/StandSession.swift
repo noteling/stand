@@ -1788,7 +1788,7 @@ public final class StandSession {
         case .said(let text):
             if employeeMode {
                 (brain as? EmployeeBrain)?.observe(.spoken(text, played: false, cutAt: nil))
-                guard employeeGate.mayPlay else { employeeSpeechBlocked(); return }
+                guard employeeMayPlay else { employeeSpeechBlocked(); return }
                 employeeFragments += text
             }
             // The words can arrive before the sound. In a discussion they wait with it.
@@ -2090,7 +2090,7 @@ public final class StandSession {
     }
 
     private func standAudio(_ pcm: Data) {
-        if employeeMode, !employeeGate.mayPlay { employeeSpeechBlocked(); return }
+        if employeeMode, !employeeMayPlay { employeeSpeechBlocked(); return }
         // Stand is answering the last utterance after all. If someone has begun to speak
         // meanwhile and the service has not been told, it is told now.
         if turnOpenSince != nil {
@@ -2140,8 +2140,8 @@ public final class StandSession {
 
     private func play(_ pcm: Data) {
         if employeeMode {
-            guard employeeGate.mayPlay else { employeeSpeechBlocked(); return }
-            if !employeeAudioWasQueued, employeeGate.fromSheet { employeeTurnFromSheet = true }
+            guard employeeMayPlay else { employeeSpeechBlocked(); return }
+            if !employeeAudioWasQueued, employeeFromSheet { employeeTurnFromSheet = true }
             employeeAudioWasQueued = true
         }
         let t = now
@@ -2968,6 +2968,11 @@ public final class StandSession {
     }
 
     // MARK: Ending and writing the run
+
+    /// The gate, with this session's unanswered look-ups: a sheet turn never plays while
+    /// the employee is still answering, whatever revoked the turn's permit (B1).
+    private var employeeMayPlay: Bool { employeeGate.mayPlay(lookUpOutstanding: !lookUps.isEmpty) }
+    private var employeeFromSheet: Bool { employeeGate.fromSheet(lookUpOutstanding: !lookUps.isEmpty) }
 
     private func revokeEmployeeSpeech() {
         let pending = employeeFragments.isEmpty ? employeePlaybackText : employeeFragments

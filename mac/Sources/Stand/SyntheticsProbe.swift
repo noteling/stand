@@ -132,18 +132,23 @@ enum SyntheticsProbe {
     private static func sheetChecks(root: URL) async throws {
         // The gate without a sheet behaves as before: nothing plays without a correlated answer.
         var plain = EmployeeSpeechGate()
-        try check(!plain.mayPlay && !plain.fromSheet, "no sheet: nothing may play unasked")
-        plain.request("a"); try check(!plain.mayPlay, "no sheet: nothing while asking")
-        try check(!plain.authorize("b") && !plain.mayPlay, "no sheet: a wrong id permits nothing")
-        try check(plain.authorize("a") && plain.mayPlay && !plain.fromSheet, "no sheet: the correlated answer permits one turn")
-        plain.voiceTurnEnded(); try check(!plain.mayPlay, "no sheet: the permit ends with the turn")
+        try check(!plain.mayPlay(lookUpOutstanding: false) && !plain.fromSheet(lookUpOutstanding: false), "no sheet: nothing may play unasked")
+        plain.request("a"); try check(!plain.mayPlay(lookUpOutstanding: true), "no sheet: nothing while asking")
+        try check(!plain.authorize("b") && !plain.mayPlay(lookUpOutstanding: true), "no sheet: a wrong id permits nothing")
+        try check(plain.authorize("a") && plain.mayPlay(lookUpOutstanding: true) && plain.mayPlay(lookUpOutstanding: false)
+                  && !plain.fromSheet(lookUpOutstanding: false), "no sheet: the correlated answer permits one turn")
+        plain.voiceTurnEnded(); try check(!plain.mayPlay(lookUpOutstanding: false), "no sheet: the permit ends with the turn")
         // With a sheet: idle turns may play from it, never while a look-up is outstanding.
         var gate = EmployeeSpeechGate(sheet: true)
-        try check(gate.mayPlay && gate.fromSheet, "sheet: an idle turn may play from the sheet")
-        gate.request("q"); try check(!gate.mayPlay && !gate.fromSheet, "sheet: nothing from the sheet while a look-up is outstanding")
-        try check(gate.authorize("q") && gate.mayPlay && !gate.fromSheet, "sheet: an answered turn is not a sheet turn")
-        gate.voiceTurnEnded(); try check(gate.fromSheet, "sheet: after the answered turn, sheet mode again")
-        gate.request("r"); gate.revoke(); try check(gate.fromSheet, "sheet: a revoked look-up leaves only the sheet")
+        try check(gate.mayPlay(lookUpOutstanding: false) && gate.fromSheet(lookUpOutstanding: false), "sheet: an idle turn may play from the sheet")
+        try check(!gate.mayPlay(lookUpOutstanding: true) && !gate.fromSheet(lookUpOutstanding: true), "sheet: nothing from the sheet while the session has a look-up outstanding")
+        gate.request("q"); try check(!gate.mayPlay(lookUpOutstanding: true) && !gate.fromSheet(lookUpOutstanding: false), "sheet: nothing from the sheet while a look-up is requested")
+        try check(gate.authorize("q") && gate.mayPlay(lookUpOutstanding: false) && !gate.fromSheet(lookUpOutstanding: false), "sheet: an answered turn is not a sheet turn")
+        gate.voiceTurnEnded(); try check(gate.fromSheet(lookUpOutstanding: false), "sheet: after the answered turn, sheet mode again")
+        gate.request("r"); gate.revoke()
+        try check(!gate.mayPlay(lookUpOutstanding: true) && !gate.fromSheet(lookUpOutstanding: true),
+                  "sheet: a revoked turn permit with the look-up still outstanding permits nothing")
+        try check(gate.fromSheet(lookUpOutstanding: false), "sheet: once no look-up is outstanding, the sheet again")
 
         try check(StandSession.acceptedSheet("NONE") == nil && StandSession.acceptedSheet("none.") == nil
                   && StandSession.acceptedSheet("  \n") == nil, "NONE or nothing is no sheet")
@@ -214,7 +219,56 @@ enum SyntheticsProbe {
         _ = session.log
         try check(session.log.contains { $0.type == "from_sheet" && $0.detail == "(cut off) I work on the Larch release." },
                   "sheet: an interrupted sheet turn is logged from_sheet too")
-        print("PASS sheet trial: off by default, unchanged without a sheet, sheet turns only while no look-up is outstanding, logged from_sheet")
+        try check(employee.spokenObservations.contains { $0.text == "I work on the Larch release." && !$0.played && $0.cutAt != nil },
+                  "sheet: an interrupted sheet turn reaches the employee as spoken, not played, with its cut time")
+        try await outstandingChecks(root: root)
+        print("PASS sheet trial: off by default, unchanged without a sheet, sheet turns only while no look-up is outstanding, logged from_sheet, cut turns passed back as spoken")
+    }
+
+    /// B1 (Rowan, stand#6): whatever ends a turn's permit, a sheet turn must not play while the
+    /// employee is still answering a look-up. One fresh session per disturbance, a slow employee.
+    private static func outstandingChecks(root: URL) async throws {
+        let disturbances: [(String, (ProbeVoice) -> Void)] = [
+            ("interrupted", { $0.emit(.interrupted) }),
+            ("second look-up", { $0.emit(.lookUp(id: "second", question: "slow: and the week before?")) }),
+            ("reconnected", { $0.emit(.reconnected("fixture reconnect")) }),
+        ]
+        var failed: [String] = []
+        for (name, disturb) in disturbances {
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("stand-outstanding-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            defer { try? manager.removeItem(at: scratch) }
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+            }
+            try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json"))
+            let employee = ProbeEmployee(), voice = ProbeVoice(), played = Counter()
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            let session = StandSession(root: scratch, label: "outstanding-check", settings: settings,
+                                       brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                       voiceKey: { "fixture-no-provider-call" })
+            session.onSpeech = { data in played.add(data.count) }
+            try await session.open()
+            let pcm = Data(count: 4800)
+            voice.emit(.lookUp(id: "deep", question: "slow: What did you decide yesterday?"))
+            _ = session.log
+            disturb(voice)
+            _ = session.log
+            voice.emit(.said("We decided to ship Friday.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete)
+            _ = session.log
+            let bytes = played.value
+            let sheetTurns = session.log.filter { $0.type == "from_sheet" }.count
+            let stillAnswering = employee.answering
+            let ok = bytes == 0 && sheetTurns == 0 && stillAnswering
+            print("\(ok ? "PASS" : "FAIL") outstanding \(name): played \(bytes) bytes, from_sheet \(sheetTurns), employee still answering \(stillAnswering)")
+            if !ok { failed.append(name) }
+            session.closeAndWait(reason: "fixture finished")
+        }
+        try check(failed.isEmpty, "sheet: nothing from the sheet while the employee is still answering (failed: \(failed.joined(separator: ", ")))")
     }
 
     private static func floorChecks(python: String, home: String, key: String, expectedMemory: String?) async throws {
@@ -336,12 +390,23 @@ for raw in sys.stdin:
         private let lock = NSLock()
         private var observed = 0
         var observationCount: Int { lock.lock(); defer { lock.unlock() }; return observed }
-        func observe(_ observation: MeetingObservation) { lock.lock(); defer { lock.unlock() }; observed += 1 }
+        private var spoken: [(text: String, played: Bool, cutAt: Double?)] = []
+        private var inFlight = 0
+        var spokenObservations: [(text: String, played: Bool, cutAt: Double?)] { lock.lock(); defer { lock.unlock() }; return spoken }
+        var answering: Bool { lock.lock(); defer { lock.unlock() }; return inFlight > 0 }
+        func observe(_ observation: MeetingObservation) {
+            lock.lock(); defer { lock.unlock() }; observed += 1
+            if case .spoken(let text, let played, let cutAt) = observation { spoken.append((text, played, cutAt)) }
+        }
         func start() async -> String? { nil }
         func stop() {}
         func giveUp() {}
+        private func began() { lock.lock(); defer { lock.unlock() }; inFlight += 1 }
+        private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
         func answer(_ question: String) async throws -> String {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            began(); defer { ended() }
+            // "slow:" questions stand for an employee still working when the room moves on.
+            try await Task.sleep(nanoseconds: question.contains("slow:") ? 3_000_000_000 : 50_000_000)
             if question == "fail" { throw StandError("fixture failure") }
             return "I am Aster, the engineer."
         }

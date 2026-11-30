@@ -30,15 +30,21 @@ public protocol EmployeeBrain: Brain {
 /// before the meeting, it approved those words in advance, so a voice turn may also play
 /// while no look-up is outstanding. Such a turn is `fromSheet`; Stand logs it and passes
 /// its words back to the employee as spoken. Without a sheet the gate is as above.
+/// "Outstanding" is the session's own list of unanswered look-ups, passed in on every
+/// call: `revoke()` ends a turn's permit, never the employee's work on a question.
 public struct EmployeeSpeechGate {
     private var requested: String?
     private var authorized = false
     /// True only when the employee supplied a sheet and the setting is on.
     public let sheet: Bool
     public init(sheet: Bool = false) { self.sheet = sheet }
-    public var mayPlay: Bool { authorized || fromSheet }
+    public func mayPlay(lookUpOutstanding: Bool) -> Bool {
+        authorized || fromSheet(lookUpOutstanding: lookUpOutstanding)
+    }
     /// A turn the sheet permits: sheet mode, no correlated answer, no look-up outstanding.
-    public var fromSheet: Bool { sheet && !authorized && requested == nil }
+    public func fromSheet(lookUpOutstanding: Bool) -> Bool {
+        sheet && !authorized && requested == nil && !lookUpOutstanding
+    }
     public mutating func request(_ id: String) { requested = id; authorized = false }
     @discardableResult public mutating func authorize(_ id: String) -> Bool {
         guard requested == id else { return false }
