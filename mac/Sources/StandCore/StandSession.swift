@@ -623,7 +623,7 @@ public final class StandSession {
             employee.onSheetWithdrawn = { [weak self] forThisMeeting in
                 self?.queue.async {
                     // Not gated on isOpen: a line that comes while the sheet is still being
-                    // written finds no sheet in force and is logged, like any other stray one.
+                    // written is held, so the answer installs no sheet (F1).
                     guard let self, !self.isClosed else { return }
                     self.withdrawSheet(forThisMeeting: forThisMeeting)
                 }

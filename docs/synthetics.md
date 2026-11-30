@@ -75,9 +75,11 @@ spoken with its cut time; a turn a response permitted plays on. The voice is tol
 (`prompts/synthetics-sheet-withdrawn.txt`) and the run logs `synthetics_sheet` `withdrawn after N sheet
 turns`. The old sheet stays in the voice's instructions, because a resumed connection keeps its setup:
 the gate, not the voice, keeps the sheet's words from being played unasked, and a turn a response
-permitted could still echo them. A `sheet_withdrawn` never ends the meeting: a duplicate, one that
-comes before the sheet request is answered (or with no sheet in force), and one naming another meeting
-or none are each logged as ignored and change nothing else. Floor does not send the line yet; until
+permitted could still echo them. A `sheet_withdrawn` that comes while the sheet request is still
+unanswered, or in the same read as its answer, is held: the answer then installs no sheet, the voice
+never gets it, and the run logs `withdrawn before the sheet was in force`. A `sheet_withdrawn` never
+ends the meeting: a duplicate, one with no sheet in force (setting off, NONE, no sheet in time), and
+one naming another meeting or none are each logged as ignored and change nothing else. Floor does not send the line yet; until
 its side ships (Codex owns it, after #130) this path is dormant.
 
 The voice may deliver the employee's response naturally, without adding claims or promises. The
