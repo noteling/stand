@@ -542,10 +542,13 @@ enum SyntheticsProbe {
             _ = m.session.log
             let logged = m.entries("synthetics_sheet")
             let bytes = m.idleTurn("I am Aster, the engineer.")
+            // The time logged is how long the request took, not the wait allowed (5 s).
+            let loggedSeconds = logged.first.flatMap { Double($0.dropFirst("none: the sheet request failed after ".count).prefix { $0 != " " }) }
             report("22 #7 sheet request fails", !m.session.closed && took < 2.5 && logged.count == 1
-                   && logged[0].hasPrefix("none: the sheet request failed after ") && logged[0].contains("fixture sheet failure")
+                   && logged[0].hasPrefix("none: the sheet request failed after ") && logged[0].hasSuffix(" s: fixture sheet failure")
+                   && (loggedSeconds ?? 99) <= took && m.employee.gaveUp == 0
                    && bytes == 0 && m.entries("from_sheet").isEmpty && !m.voice.instructions.contains("# The employee's sheet"),
-                   String(format: "open took %.2f s, log \(logged), sheet turn played \(bytes)", took))
+                   String(format: "open took %.2f s, log \(logged), sheet turn played \(bytes), gave up \(m.employee.gaveUp)", took))
             m.close()
         }
         // 23. stand#7, the other side: a sheet request still unanswered when the wait runs out is
@@ -555,8 +558,8 @@ enum SyntheticsProbe {
             _ = m.session.log
             let logged = m.entries("synthetics_sheet")
             let bytes = m.idleTurn("I am Aster, the engineer.")
-            report("23 #7 sheet request times out", !m.session.closed && logged == ["none: no sheet after 1 s"] && bytes == 0,
-                   "log \(logged), sheet turn played \(bytes)")
+            report("23 #7 sheet request times out", !m.session.closed && logged == ["none: no sheet after 1 s"] && bytes == 0
+                   && m.employee.gaveUp == 1, "log \(logged), sheet turn played \(bytes), gave up \(m.employee.gaveUp)")
             m.close()
         }
         // 18. A withdrawal naming another meeting (or none): logged, nothing else; the sheet stays.
@@ -802,7 +805,9 @@ for raw in sys.stdin:
         }
         func start() async -> String? { nil }
         func stop() {}
-        func giveUp() {}
+        private var gaveUpCount = 0
+        var gaveUp: Int { lock.lock(); defer { lock.unlock() }; return gaveUpCount }
+        func giveUp() { lock.lock(); defer { lock.unlock() }; gaveUpCount += 1 }
         private func began() { lock.lock(); defer { lock.unlock() }; inFlight += 1 }
         private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
         func answer(_ question: String, purpose: String) async throws -> String {
