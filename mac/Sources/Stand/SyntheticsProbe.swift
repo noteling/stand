@@ -794,6 +794,22 @@ enum SyntheticsProbe {
         let ordinary = try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true, verbatim: true)
         report("2b ordinary instructions ignore it", ordinary == (try Project.instructions(root: root, talk: "", brief: "b", canLookUp: true)), "")
 
+        // 2c. A voice prompt that has lost the sentence is refused with the setting on, not silently left as it is.
+        do {
+            let manager = FileManager.default
+            let edited = manager.temporaryDirectory.appendingPathComponent("stand-verbatim-prompt-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: edited.appendingPathComponent("prompts"), withIntermediateDirectories: true)
+            defer { try? manager.removeItem(at: edited) }
+            for name in ["synthetics-voice.md", "synthetics-voice-verbatim.md"] {
+                var text = try String(contentsOf: root.appendingPathComponent("prompts/" + name), encoding: .utf8)
+                if name == "synthetics-voice.md" { text = text.replacingOccurrences(of: Project.relaySentence, with: "If the employee answers, say it.") }
+                try text.write(to: edited.appendingPathComponent("prompts/" + name), atomically: true, encoding: .utf8)
+            }
+            let refused = (try? Project.instructions(root: edited, talk: "", identity: identity, verbatim: true)) == nil
+            let offStill = (try? Project.instructions(root: edited, talk: "", identity: identity)) != nil
+            report("2c prompt without the sentence", refused && offStill, "refused with the setting \(refused), fine without \(offStill)")
+        } catch { report("2c prompt without the sentence", false, "\(error)") }
+
         // 3. The speech request, byte for byte, and what each streamed line is taken as.
         let request = json(GeminiSpeech.request(text: "My records say M2 shipped Nov 26, but the room says it slipped.", voice: "Puck"))
         let expected = #"{"generation_config":{"speech_config":[{"voice":"Puck"}]},"input":[{"content":[{"text":"My records say M2 shipped Nov 26, but the room says it slipped.","type":"text"}],"type":"user_input"}],"model":"gemini-3.8-flash-tts","response_format":{"mime_type":"audio\/l16","sample_rate":24000,"type":"audio"},"stream":true}"#
@@ -969,6 +985,21 @@ enum SyntheticsProbe {
             speaker.send(pcm, to: 1); _ = s.log
             report("17 stale audio", stale == 0 && played.value == pcm.count, "stale played \(stale), current \(played.value)")
         } catch { report("17 stale audio", false, "\(error)") }
+        // 18. Someone starts speaking (marked activity): the answer stops then, and is stopped as that, not by loudness alone.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker, made: made)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { speaker.requests.count == 1 }
+            speaker.send(Data(count: 480_000)); _ = s.log
+            var loud = Data()
+            for i in 0..<8000 { var sample = Int16(i % 32 < 16 ? 8000 : -8000); withUnsafeBytes(of: &sample) { loud.append(contentsOf: $0) } }
+            s.hear(loud); _ = s.log
+            let cut = s.log.first { $0.type == "verbatim_cut" }?.detail ?? "none"
+            report("18 someone speaks", speaker.stream?.cancelled == true && cut.hasPrefix("someone spoke") && played.value == 480_000,
+                   "cut: \(cut.prefix(60))")
+        } catch { report("18 someone speaks", false, "\(error)") }
         // 14. Setting off: the voice model says the answer, as today; no speech is made.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker(), made = Counter()
