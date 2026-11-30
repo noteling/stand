@@ -406,8 +406,10 @@ enum SyntheticsProbe {
             // The cut part is gone from Stand's timeline too: an answer after it plays out at once,
             // not after the 5 s the withdrawn turn would have taken.
             _ = try await m.answeredTurn("q4", "What did you ship?", words: "Larch.")
-            let soon = (try? await wait("answer played") { m.employee.spokenObservations.contains { $0.text == "Larch." && $0.played } }) != nil
-            report("4 timeline cut", soon, "answer played within 3 s \(soon)")
+            let started = Date()
+            try? await wait("answer played") { m.employee.spokenObservations.contains { $0.text == "Larch." && $0.played } }
+            let took = Date().timeIntervalSince(started)
+            report("4 timeline cut", took < 1.5, String(format: "answer played out after %.2f s", took))
             m.close()
         }
         // 5. stand#8 alone: the room interrupts in that window, no withdrawal: one cut-off entry.
@@ -449,10 +451,14 @@ enum SyntheticsProbe {
             let m = try await SheetMeeting(root: root, sheetSetting: true)
             _ = m.idleTurn("I am Aster, the engineer.")
             try? await Task.sleep(nanoseconds: 300_000_000)
+            let flushesBefore = m.flushes.value
             m.employee.withdraw(); _ = m.session.log
             let told = m.voice.informs.filter { $0 == withdrawnText }.count
             let logged = m.entries("synthetics_sheet").filter { $0.hasPrefix("withdrawn") }
-            report("8 told and logged", told == 1 && logged == ["withdrawn after 1 sheet turn"], "informs \(told), log \(logged)")
+            // That turn has played out: nothing is audible, so nothing is flushed.
+            let flushed = m.flushes.value > flushesBefore
+            report("8 told and logged", told == 1 && logged == ["withdrawn after 1 sheet turn"] && !flushed,
+                   "informs \(told), log \(logged), flushed \(flushed)")
             m.close()
         }
         // 9. The sheet request says it is the sheet; ordinary look-ups say nothing.
