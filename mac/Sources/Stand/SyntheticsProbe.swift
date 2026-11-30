@@ -747,12 +747,13 @@ enum SyntheticsProbe {
         // 8. The service's message: the fragment's languageCode is kept.
         let parsed = [GeminiLive.heard(["inputTranscription": ["text": "M2 slipped", "languageCode": "en-US"]]),
                       GeminiLive.heard(["inputTranscription": ["text": "M2 slipped"]]),
-                      GeminiLive.heard(["inputTranscription": ["text": "", "languageCode": "en"]])]
+                      GeminiLive.heard(["inputTranscription": ["text": "", "languageCode": "en"]]),
+                      GeminiLive.heard(["inputTranscription": ["text": "M2 slipped", "languageCode": ""]])]
         let described = parsed.map { event -> String in
             if case .heard(let text, let language)? = event { return "\(text)|\(language ?? "-")" }
             return "nil"
         }
-        report("8 languageCode read from the service", described == ["M2 slipped|en-US", "M2 slipped|-", "nil"], "\(described)")
+        report("8 languageCode read from the service", described == ["M2 slipped|en-US", "M2 slipped|-", "nil", "M2 slipped|-"], "\(described)")
         try check(failed.isEmpty, "hearing (failed: \(failed.joined(separator: ", ")))")
     }
 
