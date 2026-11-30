@@ -666,6 +666,112 @@ enum SyntheticsProbe {
                 && m.entries("lookup_reask_prompt").count == 1
             report(name, ok, "a6 \(responses(m, "a6").map(\.quietly)), own turn \(own), played \(played), from_sheet \(sheetTurns)")
         }
+        // stand#18 residual: a turn of the voice model's own was blocked while the call was outstanding.
+        let afterBlocked = "The room spoke before the employee's answer arrived, so none of it was said. Nothing you said yourself since then was heard either. If the room still wants something from the employee, call look_it_up now with the question as it stands. Don't answer it yourself. Otherwise stay silent."
+        let fact = "Larch milestone M2 shipped on 2026-11-26."
+        // R7 (fail-first): the blocked turn is still in progress when the answer lands: the prompt says the
+        // voice's own words weren't heard either, and goes INTERRUPT.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a7", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            _ = await until { !responses(m, "a7").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.turnComplete); _ = m.session.log
+            let r = responses(m, "a7"), scheduling = m.entries("lookup_reask_scheduling")
+            let ok = r.count == 1 && !r[0].quietly && r[0].answer == afterBlocked && m.voice.interruptedIds == ["a7"]
+                && scheduling == ["INTERRUPT; blocked since call: yes"] && m.entries("employee_speech_blocked").count == 1
+            report("R7 blocked turn in progress: the after-blocked prompt, INTERRUPT", ok,
+                   "a7 \(r.map { ($0.quietly, $0.answer.prefix(60)) }), interrupted \(m.voice.interruptedIds), scheduling \(scheduling)")
+        }
+        // R8 (fail-first): the blocked turn ended before the answer landed: the after-blocked prompt, WHEN_IDLE.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a8", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); m.voice.emit(.turnComplete); _ = m.session.log
+            _ = await until { !responses(m, "a8").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let r = responses(m, "a8"), scheduling = m.entries("lookup_reask_scheduling")
+            let ok = r.count == 1 && !r[0].quietly && r[0].answer == afterBlocked && m.voice.interruptedIds.isEmpty
+                && scheduling == ["WHEN_IDLE; blocked since call: yes"]
+            report("R8 blocked turn over: the after-blocked prompt, WHEN_IDLE", ok,
+                   "a8 \(r.map { ($0.quietly, $0.answer.prefix(60)) }), interrupted \(m.voice.interruptedIds), scheduling \(scheduling)")
+        }
+        // R9 (pin): no blocked turn: today's prompt, WHEN_IDLE.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a9", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            _ = await until { !responses(m, "a9").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let scheduling = m.entries("lookup_reask_scheduling"), asked = m.entries("lookup_reask_prompt")
+            let ok = prompted(responses(m, "a9")) && m.voice.interruptedIds.isEmpty
+                && scheduling == ["WHEN_IDLE; blocked since call: no"] && asked == ["slow: has M2 shipped?"]
+            report("R9 no blocked turn: today's prompt, not INTERRUPT", ok,
+                   "a9 \(responses(m, "a9").map(\.quietly)), interrupted \(m.voice.interruptedIds), scheduling \(scheduling), prompt \(asked)")
+        }
+        // R10 (pin): part of the turn in progress was played (from the sheet) before the rest was blocked: never INTERRUPT.
+        do {
+            let m = try await meeting(sheet: true); defer { m.close() }
+            m.voice.emit(.said("I'm Aster.")); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            m.voice.emit(.lookUp(id: "a10", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            _ = await until { !responses(m, "a10").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.turnComplete); _ = m.session.log
+            let r = responses(m, "a10")
+            let scheduling = m.entries("lookup_reask_scheduling")
+            let ok = r.count == 1 && !r[0].quietly && m.voice.interruptedIds.isEmpty && m.played.value == 4800
+                && scheduling == ["WHEN_IDLE; blocked since call: yes"]
+            report("R10 a turn partly played is never interrupted", ok,
+                   "a10 \(r.map(\.quietly)), interrupted \(m.voice.interruptedIds), played \(m.played.value), scheduling \(scheduling)")
+        }
+        // R11 (pin): the turn in progress was blocked, but an earlier turn is still being heard: never INTERRUPT.
+        do {
+            let m = try await meeting(sheet: true); defer { m.close() }
+            let long = m.idleTurn("I'm Aster, the engineer on Larch.", bytes: 240_000)
+            m.voice.emit(.lookUp(id: "a11", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            _ = await until { !responses(m, "a11").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.turnComplete); _ = m.session.log
+            let r = responses(m, "a11")
+            let ok = long == 240_000 && r.count == 1 && !r[0].quietly && m.voice.interruptedIds.isEmpty
+            report("R11 never INTERRUPT while earlier speech is still playing", ok,
+                   "played \(long), a11 \(r.map(\.quietly)), interrupted \(m.voice.interruptedIds)")
+        }
+        // R12: an earlier turn played and ended; the blocked turn now in progress has played nothing: INTERRUPT.
+        do {
+            let m = try await meeting(); defer { m.close() }
+            _ = try await m.answeredTurn("q12", "Who are you?", words: "I'm Aster.")
+            try await Task.sleep(nanoseconds: 300_000_000)
+            m.voice.emit(.lookUp(id: "a12", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            _ = await until { !responses(m, "a12").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.turnComplete); _ = m.session.log
+            let ok = m.voice.interruptedIds == ["a12"] && m.played.value == 4800
+            report("R12 an earlier turn's sound doesn't count against the turn in progress", ok,
+                   "interrupted \(m.voice.interruptedIds), played \(m.played.value)")
+        }
+        // R13: a blocked turn in progress, but the look-up ran out of time: the quiet response, never INTERRUPT.
+        do {
+            let m = try await meeting(limit: 0.3); defer { m.close() }
+            m.voice.emit(.lookUp(id: "a13", question: "slow: has M2 shipped?")); _ = m.session.log
+            m.roomSpeaks()
+            m.voice.emit(.said(fact)); m.voice.emit(.audio(Data(count: 4800))); _ = m.session.log
+            _ = await until { !responses(m, "a13").isEmpty }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            m.voice.emit(.turnComplete); _ = m.session.log
+            let ok = silent(responses(m, "a13")) && m.voice.interruptedIds.isEmpty && m.entries("lookup_reask_scheduling").isEmpty
+            report("R13 a failed look-up keeps the quiet response with a blocked turn in progress", ok,
+                   "a13 \(responses(m, "a13").map(\.quietly)), interrupted \(m.voice.interruptedIds)")
+        }
         try check(failed.isEmpty, "overtaken (stand#18): \(failed.joined(separator: ", "))")
     }
 
@@ -1893,6 +1999,12 @@ for raw in sys.stdin:
         func respond(lookUp id: String, answer: String, quietly: Bool) {
             lock.lock(); defer { lock.unlock() }; responses += 1; responded.append((id, answer, quietly))
         }
+        /// INTERRUPT responses (stand#18): kept with the others, and their ids apart.
+        func interrupt(lookUp id: String, answer: String) {
+            lock.lock(); defer { lock.unlock() }; responses += 1; responded.append((id, answer, false)); interrupting.append(id)
+        }
+        private var interrupting: [String] = []
+        var interruptedIds: [String] { lock.lock(); defer { lock.unlock() }; return interrupting }
         private var responded: [(id: String, answer: String, quietly: Bool)] = []
         var lookUpResponses: [(id: String, answer: String, quietly: Bool)] { lock.lock(); defer { lock.unlock() }; return responded }
         var respondedIds: [String] { lock.lock(); defer { lock.unlock() }; return responded.map(\.id) }

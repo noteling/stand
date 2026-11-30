@@ -71,6 +71,16 @@ model; `lookup_answer_overtaken` logs its length and `lookup_reask_prompt` the q
 permit already lost to a note keeps the quiet response. With the sheet in force, a turn the voice model
 takes on that prompt may play from the sheet, as any idle turn may.
 
+If a turn of the voice model's own was blocked while the call was outstanding, its history holds that
+turn as said, so the prompt adds "Nothing you said yourself since then was heard either." after the
+first sentence. If that blocked turn is still in progress when the answer lands, with none of it played
+and nothing of Stand's still being heard, the prompt goes `INTERRUPT` so the voice gets it at once;
+otherwise `WHEN_IDLE`. Right after `lookup_reask_prompt` (detail: the question,
+unchanged) comes `lookup_reask_scheduling`, detail `INTERRUPT; blocked since call: yes` or
+`WHEN_IDLE; blocked since call: yes|no`. A turn is never told it was blocked at the moment it is blocked (a limit: it may still finish its
+sentence before the prompt comes). How the service treats `INTERRUPT` on a `BLOCKING` call is unproven;
+if it errors or closes the session, the fallback is the added sentence alone.
+
 ### Opt-in meeting sheet (trial)
 
 `brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)

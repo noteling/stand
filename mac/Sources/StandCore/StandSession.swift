@@ -359,6 +359,8 @@ public final class StandSession {
     private var employeeFragments = ""
     private var employeePlaybackText = ""
     private var employeeBlockedThisTurn = false
+    /// Some of the voice turn in progress has been played; only a turn's end or an interruption clears it (stand#18).
+    private var employeeAudioThisTurn = false
     private var employeePlaybackGeneration = 0
     private var employeeAudioWasQueued = false
     public private(set) var speakerName = "Stand"
@@ -498,6 +500,9 @@ public final class StandSession {
         /// stand#18: room speech revoked the permit this call's answer was to use. When the answer
         /// lands, the voice model is told nothing was said and may ask again.
         var overtakenByRoom = false
+        /// stand#18: a voice turn was blocked while this was outstanding. The voice model's history
+        /// holds that turn as said, so its re-ask prompt says it wasn't heard either.
+        var blockedTurnSince = false
     }
     /// The look-up the employee is at work on (employee mode), until its brain call returns.
     private var brainBusyWith: String?
@@ -1901,6 +1906,7 @@ public final class StandSession {
             if held != nil, !text.isEmpty { held?.text += text } else { addTranscript(.stand, text) }
         case .interrupted:
             if employeeMode { revokeEmployeeSpeech() }
+            employeeAudioThisTurn = false
             turnOpenSince = nil
             interrupted()
             saidThisTurn = false
@@ -1909,6 +1915,7 @@ public final class StandSession {
         case .turnComplete:
             defer { if employeeMode { employeeTurnEnded() } }
             employeeBlockedThisTurn = false
+            employeeAudioThisTurn = false
             turnOpenSince = nil
             releaseStart(why: "the model's turn was over")
             turnCompleteAt = now
@@ -2025,6 +2032,9 @@ public final class StandSession {
     /// What it is told, as a turn of its own, when room speech overtook the only answer (stand#18).
     /// The answer's words never go with it.
     private static let overtakenResponse = "The room spoke before the employee's answer arrived, so none of it was said. If the room still wants something from the employee, call look_it_up now with the question as it stands. Don't answer it yourself. Otherwise stay silent."
+    /// The same when a turn of the voice model's own was blocked while the call was outstanding: from where
+    /// it stands, it has answered already (stand#18 residual).
+    private static let overtakenAfterBlockedResponse = "The room spoke before the employee's answer arrived, so none of it was said. Nothing you said yourself since then was heard either. If the room still wants something from the employee, call look_it_up now with the question as it stands. Don't answer it yourself. Otherwise stay silent."
 
     /// Stand asked its brain something. The answer goes back to the voice model as the
     /// point to make; Stand says it in its own words.
@@ -2154,12 +2164,21 @@ public final class StandSession {
                 // stand#18: room speech, and nothing else since, kept the room from hearing it. The call
                 // gets one response that gives the voice model a turn to ask again; the answer stays here.
                 let reAsk = note == nil && !hushedSince && lookUp.overtakenByRoom
-                live?.respond(lookUp: id, answer: reAsk ? Self.overtakenResponse : Self.noEmployeeResponse, quietly: !reAsk)
+                // A turn in progress that was blocked, with nothing of it heard and nothing playing, gives way to
+                // the prompt at once (INTERRUPT); otherwise the prompt waits for the voice to be idle.
+                let interrupting = reAsk && employeeBlockedThisTurn && !employeeAudioThisTurn && now >= playUntil
+                let prompt = lookUp.blockedTurnSince ? Self.overtakenAfterBlockedResponse : Self.overtakenResponse
+                if interrupting { live?.interrupt(lookUp: id, answer: prompt) }
+                else { live?.respond(lookUp: id, answer: reAsk ? prompt : Self.noEmployeeResponse, quietly: !reAsk) }
                 record("employee_response_unavailable", detail: note ?? "overtaken")
                 if note == nil {
                     record("lookup_answer_overtaken", detail: String(format: "%.1f s: %d characters", now - asked, answer.count))
                 }
-                if reAsk { record("lookup_reask_prompt", detail: lookUp.question) }
+                if reAsk {
+                    record("lookup_reask_prompt", detail: lookUp.question)
+                    record("lookup_reask_scheduling", detail: (interrupting ? "INTERRUPT" : "WHEN_IDLE")
+                           + "; blocked since call: " + (lookUp.blockedTurnSince ? "yes" : "no"))
+                }
                 return
             }
         }
@@ -2341,6 +2360,7 @@ public final class StandSession {
             guard employeeMayPlay else { employeeSpeechBlocked(); return }
             if !employeeAudioWasQueued, employeeFromSheet { employeeTurnFromSheet = true }
             employeeAudioWasQueued = true
+            employeeAudioThisTurn = true
             roomUnanswered = false
         }
         let t = now
@@ -3356,6 +3376,7 @@ public final class StandSession {
     private func employeeSpeechBlocked() {
         guard !employeeBlockedThisTurn else { return }
         employeeBlockedThisTurn = true
+        for id in lookUps.keys { lookUps[id]?.blockedTurnSince = true }
         record("employee_speech_blocked")
         onUpdate?(.brainBusy("waiting for the employee's response"))
     }
