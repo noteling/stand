@@ -66,7 +66,9 @@ public struct BrainSettings {
     /// as "en-US". The voice is told the meeting is in it, and the room's speech is transcribed
     /// with it as a hint and the employee's names as words to listen for (stand#6 rerun).
     public var syntheticsLanguage = ""
-    /// Stub: not read yet.
+    /// Synthetics mode only, off by default: the employee's answer is played to the room as it
+    /// wrote it, through a text-to-speech stream in the session's voice, and the voice model only
+    /// learns it (stand voice fidelity). Off, the voice model says the answer itself, as before.
     public var syntheticsVerbatim = false
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
@@ -126,6 +128,7 @@ public struct BrainSettings {
             if let limit = json["docsStuffLimitChars"] as? Int, limit >= 0 { settings.docsStuffLimitChars = limit }
             settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
             if let code = text("syntheticsLanguage"), Hearing.isLanguageCode(code) { settings.syntheticsLanguage = code }
+            settings.syntheticsVerbatim = json["syntheticsVerbatim"] as? Bool ?? false
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup

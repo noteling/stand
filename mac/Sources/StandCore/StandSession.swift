@@ -330,6 +330,18 @@ public final class StandSession {
     private var sheetWithdrawnText = ""
     /// stand#9 F1: the sheet request is sent and not yet answered (touched only on `queue`).
     private var sheetAskOutstanding = false
+    /// Voice fidelity (`syntheticsVerbatim`): what speaks the employee's answer as written, and the key it uses.
+    private let speakerFactory: (() -> VerbatimSpeaker)?
+    private var speaker: VerbatimSpeaker?
+    private var speakerKey = ""
+    /// The answer being spoken as written, from its request until its last sound has been heard.
+    private struct VerbatimTurn {
+        let generation: Int, text: String, answeredAt: Double
+        var stream: VerbatimStream?
+        var audioQueued = false, ended = false
+    }
+    private var verbatim: VerbatimTurn?
+    private var verbatimGeneration = 0
     public static let sheetLimit = 1500
     /// The employee's sheet as written, or nil: NONE, empty or too long means no sheet.
     public static func acceptedSheet(_ text: String) -> String? {
@@ -553,6 +565,7 @@ public final class StandSession {
         self.root = root
         self.settings = settings
         self.brainFactory = brainFactory; self.voiceFactory = voiceFactory; self.voiceKey = voiceKey
+        self.speakerFactory = speaker
         marker = SpeechMarker(level: settings.roomVoiceLevel, endsAfter: settings.ownActivityEndsAfter)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd'T'HH-mm-ss"
@@ -752,10 +765,13 @@ public final class StandSession {
         let hearing = employeeIdentity.flatMap { identity in
             brainSettings.syntheticsLanguage.isEmpty ? nil : Hearing(language: brainSettings.syntheticsLanguage, identity: identity)
         }
+        // The answer played as written, employee mode only (`syntheticsVerbatim`, off by default).
+        let verbatimOn = employeeIdentity != nil && brainSettings.syntheticsVerbatim
         let instructions = try Project.instructions(root: root, talk: settings.talk, brief: settings.brief, canLookUp: brain != nil,
                                                     notesOutline: outline, canAskHuman: settings.canAskHuman, screen: screen != nil,
                                                     identity: employeeIdentity, sheet: sheet,
-                                                    language: hearing.map { Hearing.languageName($0.languageCodes[0]) })
+                                                    language: hearing.map { Hearing.languageName($0.languageCodes[0]) },
+                                                    verbatim: verbatimOn)
         beginText = try Project.stageManagerBegin(root: root)
         carryOnText = try Project.stageManagerCarryOn(root: root)
         if !attending, settings.handsSections {
@@ -868,6 +884,11 @@ public final class StandSession {
             if let hearing {
                 record("synthetics_language", detail: "\(hearing.languageCodes[0]) (\(Hearing.languageName(hearing.languageCodes[0]))); listening for: "
                        + hearing.vocabulary.joined(separator: ", "))
+            }
+            if verbatimOn {
+                speaker = speakerFactory?() ?? GeminiSpeech()
+                speakerKey = key
+                record("synthetics_verbatim", detail: "the employee's answers are played as written: \(GeminiSpeech.model), voice \(voice)")
             }
             if let prompterProblem { record("brain_problem", detail: "the prompter: \(prompterProblem)") }
             if let watchProblem { record("brain_problem", detail: "the watch: \(watchProblem)") }
@@ -1585,6 +1606,7 @@ public final class StandSession {
                     if at < playUntil { self.ear?.warm() }
                 case .started(_, let leadIn):
                     self.utterancesOpened += 1
+                    if self.employeeMode { self.stopVerbatim(at: t, why: "someone spoke") }
                     self.earNext = nil
                     self.callOpenSince = nil
                     send()
@@ -1768,7 +1790,9 @@ public final class StandSession {
         lastRoomVoice = t
         nudged = false
         if !roomSpeaking {
-            if employeeMode { revokeEmployeeSpeech() }
+            // With marked activity the answer played as written stops when an utterance starts, as the voice
+            // model's own speech stops when the service is told of it; a sound alone revokes only the permit.
+            if employeeMode { revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity) }
             roomSpeaking = true
             roomBeganAt = t
             record("room_start")
@@ -1935,7 +1959,8 @@ public final class StandSession {
             reported.thoughts += thoughts
             record("usage", detail: "given \(promptText) text and \(promptAudio) audio tokens; produced \(responseAudio) audio, \(responseText) text, \(thoughts) of thinking")
         case .reconnected(let why):
-            if employeeMode { revokeEmployeeSpeech() }
+            // The answer played as written doesn't come through this connection, and plays on.
+            if employeeMode { revokeEmployeeSpeech(keepingVerbatim: true) }
             record("reconnected", detail: why)
             turnOpenSince = nil
             releaseStart(why: "the connection was replaced")
@@ -2023,6 +2048,16 @@ public final class StandSession {
         let t = now
         record("lookup_answer", detail: String(format: "%.1f s: %@%@", t - asked, answer, note.map { " (\($0))" } ?? ""))
         onUpdate?(.lookedUp(answer, seconds: t - asked))
+        if employeeMode, speaker != nil {
+            // `syntheticsVerbatim`: the voice model learns the answer and says nothing; the room hears it
+            // as the employee wrote it. The permit is spent here, so no turn of the voice model's plays.
+            employeeGate.revoke()
+            lookUpAnsweredAt = t
+            endOpenUtterance(at: t)
+            live?.respond(lookUp: id, answer: answer, quietly: true)
+            speakVerbatim(answer, answeredAt: t)
+            return
+        }
         // If its human hushed Stand in the meantime, it learns the answer and keeps quiet.
         let quietly = hushedAt.map { $0 > asked } ?? false
         guard lookUp.told else {
@@ -2183,8 +2218,8 @@ public final class StandSession {
         for chunk in reply.audio { play(chunk) }
     }
 
-    private func play(_ pcm: Data) {
-        if employeeMode {
+    private func play(_ pcm: Data, asWritten: Bool = false) {
+        if employeeMode, !asWritten {
             guard employeeMayPlay else { employeeSpeechBlocked(); return }
             if !employeeAudioWasQueued, employeeFromSheet { employeeTurnFromSheet = true }
             employeeAudioWasQueued = true
@@ -3016,7 +3051,8 @@ public final class StandSession {
 
     /// The gate, with this session's unanswered look-ups: a sheet turn never plays while
     /// the employee is still answering, whatever revoked the turn's permit (B1).
-    private var employeeMayPlay: Bool { employeeGate.mayPlay(lookUpOutstanding: !lookUps.isEmpty) }
+    /// Nothing of the voice model's own plays while an answer is being played as written.
+    private var employeeMayPlay: Bool { verbatim == nil && employeeGate.mayPlay(lookUpOutstanding: !lookUps.isEmpty) }
     private var employeeFromSheet: Bool { employeeGate.fromSheet(lookUpOutstanding: !lookUps.isEmpty) }
 
     /// stand#9: the employee withdrew its sheet. No sheet turn plays again in this meeting; a
@@ -3056,7 +3092,8 @@ public final class StandSession {
         record("from_sheet", detail: detail)
     }
 
-    private func revokeEmployeeSpeech() {
+    private func revokeEmployeeSpeech(keepingVerbatim: Bool = false) {
+        if !keepingVerbatim { stopVerbatim(at: now, why: "revoked") }
         // An ended turn whose audio still plays, then the turn being generated (both can be
         // queued at once): each reaches the employee as cut, and a sheet one is logged cut off.
         let t = now
@@ -3073,6 +3110,82 @@ public final class StandSession {
         employeePlaybackGeneration += 1
         employeeTurnFromSheet = false
         employeeGate.revoke()
+    }
+
+    // MARK: The answer played as written (`syntheticsVerbatim`)
+
+    private func speakVerbatim(_ answer: String, answeredAt: Double) {
+        let text = Verbatim.spoken(answer)
+        guard let speaker, !text.isEmpty else {
+            record("verbatim_empty", detail: "nothing to say aloud in: " + answer)
+            (brain as? EmployeeBrain)?.observe(.spoken(answer, played: false, cutAt: nil))
+            return
+        }
+        verbatimGeneration += 1
+        let generation = verbatimGeneration, queue = self.queue
+        record("verbatim", detail: text)
+        verbatim = VerbatimTurn(generation: generation, text: text, answeredAt: answeredAt)
+        let stream = speaker.speak(text, voice: voice, apiKey: speakerKey,
+                                   onAudio: { [weak self] pcm in queue.async { self?.verbatimAudio(pcm, generation) } },
+                                   onEnd: { [weak self] problem in queue.async { self?.verbatimEnded(problem, generation) } })
+        if verbatim?.generation == generation { verbatim?.stream = stream } else { stream.cancel() }
+    }
+
+    private func verbatimAudio(_ pcm: Data, _ generation: Int) {
+        guard !isClosed, let turn = verbatim, turn.generation == generation, !turn.ended else { return }
+        if !turn.audioQueued {
+            verbatim?.audioQueued = true
+            record("verbatim_start", detail: String(format: "%.2f s after the answer", now - turn.answeredAt))
+            addTranscript(.stand, turn.text)
+            if turnOpenSince != nil {
+                turnOpenSince = nil
+                releaseStart(why: "Stand began to speak")
+            }
+        }
+        spokeThisTurn = true
+        play(pcm, asWritten: true)
+    }
+
+    private func verbatimEnded(_ problem: String?, _ generation: Int) {
+        guard !isClosed, let turn = verbatim, turn.generation == generation, !turn.ended else { return }
+        verbatim?.ended = true
+        if let problem, !turn.audioQueued {
+            // Never a paraphrase in its place: nothing is said, and the employee is told it wasn't.
+            verbatim = nil
+            record("verbatim_failed", detail: problem)
+            (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: false, cutAt: nil))
+            return
+        }
+        if let problem { record("verbatim_failed", detail: "after part of it was played: " + problem) }
+        let ranOut = playUntil
+        queue.asyncAfter(deadline: .now() + max(0, ranOut - now)) { [weak self] in
+            guard let self, !self.isClosed, self.verbatim?.generation == generation else { return }
+            self.verbatim = nil
+            if problem == nil { self.record("verbatim_played") }
+            (self.brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: problem == nil, cutAt: problem == nil ? nil : ranOut))
+        }
+    }
+
+    /// Hush, an interruption, someone speaking, a note, a new look-up, the end: the answer being
+    /// played as written stops at once. What had not sounded is dropped, and the employee hears where.
+    private func stopVerbatim(at t: Double, why: String) {
+        guard let turn = verbatim else { return }
+        verbatim = nil
+        verbatimGeneration += 1
+        turn.stream?.cancel()
+        let unheard = max(0, playUntil - t)
+        if turn.audioQueued, turn.ended, unheard == 0 {
+            // All of it had been heard; only the note saying so was still to come.
+            record("verbatim_played")
+            (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: true, cutAt: nil))
+            return
+        }
+        if turn.audioQueued, unheard > 0 {
+            cutSpeech(at: t)
+            onFlush?()
+        }
+        record("verbatim_cut", detail: (turn.audioQueued ? String(format: "%@, %.1f s unheard: ", why, unheard) : why + ", before any of it played: ") + turn.text)
+        (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: false, cutAt: t))
     }
 
     private func employeeTurnEnded() {

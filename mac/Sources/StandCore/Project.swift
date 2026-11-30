@@ -189,10 +189,19 @@ public enum Project {
                                     verbatim: Bool = false) throws -> String {
         if let identity {
             guard talk.isEmpty else { throw StandError("Synthetics mode currently joins a discussion; choose Attend, without a prepared Stand talk.") }
-            let voice = try read("prompts/synthetics-voice.md", root: root)
+            var voice = try read("prompts/synthetics-voice.md", root: root)
                 .replacingOccurrences(of: "{name}", with: identity.name)
                 .replacingOccurrences(of: "{persona}", with: identity.persona)
                 .replacingOccurrences(of: "{aliases}", with: identity.aliases.joined(separator: ", "))
+            // `syntheticsVerbatim`: the answer is played to the room as written, so the sentence that
+            // tells the voice to say it is replaced by one that tells it not to. Nothing else changes.
+            if verbatim {
+                guard voice.components(separatedBy: relaySentence).count == 2 else {
+                    throw StandError("prompts/synthetics-voice.md no longer has the sentence that syntheticsVerbatim replaces.")
+                }
+                voice = voice.replacingOccurrences(of: relaySentence, with: try read("prompts/synthetics-voice-verbatim.md", root: root)
+                    .trimmingCharacters(in: .whitespacesAndNewlines))
+            }
             // A meeting language (`syntheticsLanguage`) adds one paragraph; without one, nothing.
             let names = ([identity.name] + identity.aliases).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
