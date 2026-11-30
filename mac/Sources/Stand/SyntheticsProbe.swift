@@ -364,13 +364,15 @@ enum SyntheticsProbe {
             let askedEarly = asked(m)
             _ = await until { responses(m, "b1").count == 1 }
             let played = idle(m)
+            let sent = m.entries("lookup_sent")
             let ok = calls.count == 2 && calls[0].contains("a1") && calls[1].contains("b1") && calls[1].contains("When did M2 ship?")
                 && aAtOnce.count == 1 && aAtOnce[0].quietly && askedEarly == ["slow: did M2 slip?"]
                 && asked(m) == ["slow: did M2 slip?", "When did M2 ship?"] && m.employee.mostAtOnce == 1
                 && m.entries("lookup_superseded") == ["slow: did M2 slip?"] && played == 4800
                 && responses(m, "a1").count == 1 && m.entries("employee_response_unavailable").isEmpty
+                && sent.count == 1 && sent[0].hasPrefix("after ") && sent[0].hasSuffix(" s: When did M2 ship?")
             report("Q1 newest ask waits, then is answered and played", ok,
-                   "calls \(calls), a1 at once \(aAtOnce.count), asked \(asked(m)), most at once \(m.employee.mostAtOnce), played \(played), unavailable \(m.entries("employee_response_unavailable"))")
+                   "calls \(calls), a1 at once \(aAtOnce.count), asked \(asked(m)), most at once \(m.employee.mostAtOnce), played \(played), sent \(sent), unavailable \(m.entries("employee_response_unavailable"))")
         }
 
         // Q2: exactly one tool response per call id, and the superseded one's before its answer lands;
