@@ -281,7 +281,8 @@ enum SyntheticsProbe {
         let session: StandSession, employee: ProbeEmployee, voice = ProbeVoice()
         let played = Counter(), flushes = Counter()
         private let scratch: URL
-        init(root: URL, sheetSetting: Bool, sheetText: String? = nil, prepare: (ProbeEmployee) -> Void = { _ in }) async throws {
+        init(root: URL, sheetSetting: Bool, sheetText: String? = nil, sheetSeconds: Double? = nil,
+             prepare: (ProbeEmployee) -> Void = { _ in }) async throws {
             let manager = FileManager.default
             scratch = manager.temporaryDirectory.appendingPathComponent("stand-withdraw-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -295,6 +296,7 @@ enum SyntheticsProbe {
             settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
             settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
             settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            if let sheetSeconds { settings.sheetSeconds = sheetSeconds }
             let voice = self.voice
             session = StandSession(root: scratch, label: "withdraw-check", settings: settings,
                                    brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
@@ -531,6 +533,32 @@ enum SyntheticsProbe {
                    "closed \(m.session.closed), log \(logged), sheet turn played \(bytes)")
             m.close()
         }
+        // 22. stand#7: a sheet request that fails at once is logged as a failure, with what failed,
+        // not as the wait running out; the meeting goes on with no sheet.
+        do {
+            let started = Date()
+            let m = try await SheetMeeting(root: root, sheetSetting: true, sheetSeconds: 5) { $0.sheetFails = true }
+            let took = Date().timeIntervalSince(started)
+            _ = m.session.log
+            let logged = m.entries("synthetics_sheet")
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("22 #7 sheet request fails", !m.session.closed && took < 2.5 && logged.count == 1
+                   && logged[0].hasPrefix("none: the sheet request failed after ") && logged[0].contains("fixture sheet failure")
+                   && bytes == 0 && m.entries("from_sheet").isEmpty && !m.voice.instructions.contains("# The employee's sheet"),
+                   String(format: "open took %.2f s, log \(logged), sheet turn played \(bytes)", took))
+            m.close()
+        }
+        // 23. stand#7, the other side: a sheet request still unanswered when the wait runs out is
+        // logged as no sheet after the wait, not as a failure.
+        do {
+            let m = try await SheetMeeting(root: root, sheetSetting: true, sheetSeconds: 1) { $0.sheetDelay = 2 }
+            _ = m.session.log
+            let logged = m.entries("synthetics_sheet")
+            let bytes = m.idleTurn("I am Aster, the engineer.")
+            report("23 #7 sheet request times out", !m.session.closed && logged == ["none: no sheet after 1 s"] && bytes == 0,
+                   "log \(logged), sheet turn played \(bytes)")
+            m.close()
+        }
         // 18. A withdrawal naming another meeting (or none): logged, nothing else; the sheet stays.
         do {
             let m = try await SheetMeeting(root: root, sheetSetting: true)
@@ -762,6 +790,10 @@ for raw in sys.stdin:
         var withdrawWhileWritingSheet = false
         /// Withdraws as the sheet answer is handed back, as one Floor read with both lines does.
         var withdrawWithSheetAnswer = false
+        /// The sheet request throws at once, as a Floor that answers with an error does (stand#7).
+        var sheetFails = false
+        /// The sheet request takes this long before it is answered.
+        var sheetDelay: Double = 0
         var spokenObservations: [(text: String, played: Bool, cutAt: Double?)] { lock.lock(); defer { lock.unlock() }; return spoken }
         var answering: Bool { lock.lock(); defer { lock.unlock() }; return inFlight > 0 }
         func observe(_ observation: MeetingObservation) {
@@ -775,6 +807,8 @@ for raw in sys.stdin:
         private func ended() { lock.lock(); defer { lock.unlock() }; inFlight -= 1 }
         func answer(_ question: String, purpose: String) async throws -> String {
             lock.lock(); asked.append((question, purpose)); lock.unlock()
+            if purpose == "sheet", sheetDelay > 0 { try await Task.sleep(nanoseconds: UInt64(sheetDelay * 1e9)) }
+            if purpose == "sheet", sheetFails { throw StandError("fixture sheet failure") }
             if purpose == "sheet", withdrawWhileWritingSheet {
                 onSheetWithdrawn?(true)
                 try await Task.sleep(nanoseconds: 200_000_000)
