@@ -10,6 +10,8 @@ enum ResumeProbe {
         /// Refuse with this reason while any earlier connection is still open; accept once they are all cancelled.
         case refuseWhileOldOpen(String)
         case refuse(String)
+        /// Accept, but only after this many seconds.
+        case acceptAfter(Double)
     }
 
     static let alreadyConnected = "BidiGenerateContent session is already connected to an existing client"
@@ -101,6 +103,8 @@ enum ResumeProbe {
                 switch answer {
                 case .accept: socket.deliver(["setupComplete": [String: Any]()])
                 case .refuse(let reason): socket.fail(reason)
+                case .acceptAfter(let seconds):
+                    DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { socket.deliver(["setupComplete": [String: Any]()]) }
                 case .refuseWhileOldOpen(let reason):
                     if earlierOpen { socket.fail(reason) } else { socket.deliver(["setupComplete": [String: Any]()]) }
                 }
@@ -215,6 +219,17 @@ enum ResumeProbe {
                 try await settle(2.0)
                 let ok = events.reconnected.isEmpty && events.closed.isEmpty && server.all.count == 2
                 report("R7 close during the wait stops the retries", ok, describe(server, events))
+            }
+            // R7b: close() while a later attempt is being set up: the accepted connection is cancelled, nothing reconnects.
+            do {
+                let (live, server, events) = try await connected([.refuse(alreadyConnected), .acceptAfter(0.6)])
+                server.all[0].deliver(["goAway": ["timeLeft": "10s"]])
+                try await settle(0.8)
+                live.close()
+                try await settle(1.0)
+                let s = server.all
+                let ok = events.reconnected.isEmpty && events.closed.isEmpty && s.count == 3 && s[2].cancelled
+                report("R7b close while a later attempt is set up", ok, describe(server, events))
             }
         } catch {
             print("FAIL resume: \(error)")
