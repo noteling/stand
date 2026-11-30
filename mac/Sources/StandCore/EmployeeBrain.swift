@@ -43,8 +43,9 @@ public extension EmployeeBrain {
 public struct EmployeeSpeechGate {
     private var requested: String?
     private var authorized = false
-    /// True only when the employee supplied a sheet and the setting is on.
-    public let sheet: Bool
+    /// True only when the employee supplied a sheet and the setting is on, until the
+    /// employee withdraws it (stand#9); there is no way back on for the meeting.
+    public private(set) var sheet: Bool
     public init(sheet: Bool = false) { self.sheet = sheet }
     public func mayPlay(lookUpOutstanding: Bool) -> Bool {
         authorized || fromSheet(lookUpOutstanding: lookUpOutstanding)
@@ -59,8 +60,8 @@ public struct EmployeeSpeechGate {
         authorized = true
         return true
     }
-    /// STUB for fail-first (main's behaviour: the sheet can't be withdrawn).
-    public mutating func withdrawSheet() {}
+    /// The sheet is withdrawn: from now on only a correlated answer permits a turn.
+    public mutating func withdrawSheet() { sheet = false }
     public mutating func revoke() { requested = nil; authorized = false }
     public mutating func voiceTurnEnded() { if authorized { revoke() } }
 }

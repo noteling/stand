@@ -121,7 +121,12 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         } catch { fail("Could not start the configured employee meeting command.") }
     }
 
-    public func answer(_ question: String) async throws -> String {
+    public func answer(_ question: String) async throws -> String { try await ask(question, purpose: nil) }
+
+    /// The same request, marked with what it is for. Floor ignores keys it doesn't know.
+    public func answer(_ question: String, purpose: String) async throws -> String { try await ask(question, purpose: purpose) }
+
+    private func ask(_ question: String, purpose: String?) async throws -> String {
         let id = UUID().uuidString.lowercased(), cancellation = Cancellation()
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { done in
@@ -134,7 +139,9 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                         done.resume(throwing: StandError("The employee is already considering a response.")); return
                     }
                     self.pending = (id, self.sequence, done)
-                    self.send(["type": "ask", "id": id, "rev": self.sequence, "question": question])
+                    var line: [String: Any] = ["type": "ask", "id": id, "rev": self.sequence, "question": question]
+                    if let purpose { line["purpose"] = purpose }
+                    self.send(line)
                     self.queue.asyncAfter(deadline: .now() + self.answerSeconds) { [weak self] in
                         guard let self, self.pending?.id == id else { return }
                         self.cancel("The employee response timed out.")
@@ -225,6 +232,12 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
             case "stale", "cancelled":
                 guard let request = pending, line["id"] as? String == request.id else { continue }
                 pending = nil; request.done.resume(throwing: StandError("The meeting changed; ask the employee again."))
+            case "sheet_withdrawn":
+                // stand#9: final for the meeting; Stand decides what it means (nothing without a sheet).
+                guard line["meeting"] as? String == meeting else {
+                    fail("The employee sent an invalid protocol line."); return
+                }
+                onSheetWithdrawn?()
             case "ended": fail("The employee meeting ended.")
             case "error": fail("Employee meeting refused: \(line["message"] as? String ?? "unknown error")")
             default: fail("The employee sent an unsupported protocol line.")

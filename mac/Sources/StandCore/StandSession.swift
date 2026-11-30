@@ -322,6 +322,12 @@ public final class StandSession {
     private var sheetNote: String?
     /// Whether the employee turn now playing was permitted by the sheet rather than an answer.
     private var employeeTurnFromSheet = false
+    /// The same for the turn whose generation has ended but whose audio is still playing (stand#8).
+    private var employeePlaybackFromSheet = false
+    /// stand#9: the employee withdrew its sheet; final for the meeting.
+    private var sheetWithdrawn = false
+    private var sheetTurns = 0
+    private var sheetWithdrawnText = ""
     public static let sheetLimit = 1500
     /// The employee's sheet as written, or nil: NONE, empty or too long means no sheet.
     public static func acceptedSheet(_ text: String) -> String? {
@@ -612,6 +618,12 @@ public final class StandSession {
                     self.finish("The employee meeting ended: " + reason)
                 }
             }
+            employee.onSheetWithdrawn = { [weak self] in
+                self?.queue.async {
+                    guard let self, self.isOpen, !self.isClosed else { return }
+                    self.withdrawSheet()
+                }
+            }
         }
         brain?.onAsk = { [weak self] ask in await self?.ask(ask) ?? false }
         brain?.onActivity = { [weak self] what in
@@ -658,7 +670,8 @@ public final class StandSession {
            let ask = try? Project.read("prompts/synthetics-sheet-request.txt", root: root) {
             onUpdate?(.brainBusy("the employee is writing its meeting sheet"))
             let asked = now
-            let said = await Self.within(settings.sheetSeconds) { try? await employee.answer(ask) }
+            sheetWithdrawnText = try Project.read("prompts/synthetics-sheet-withdrawn.txt", root: root)
+            let said = await Self.within(settings.sheetSeconds) { try? await employee.answer(ask, purpose: "sheet") }
             if case .some(.some(let text)) = said {
                 sheet = Self.acceptedSheet(text)
                 sheetNote = sheet == nil ? "none: the employee wrote NONE, nothing, or more than \(Self.sheetLimit) characters"
@@ -2974,14 +2987,43 @@ public final class StandSession {
     private var employeeMayPlay: Bool { employeeGate.mayPlay(lookUpOutstanding: !lookUps.isEmpty) }
     private var employeeFromSheet: Bool { employeeGate.fromSheet(lookUpOutstanding: !lookUps.isEmpty) }
 
+    /// stand#9: the employee withdrew its sheet. No sheet turn plays again in this meeting; a
+    /// sheet turn the room is hearing now is cut at once, as hush cuts; an answered turn plays on.
+    /// The old words stay in the voice's instructions: the gate, not the voice, holds this.
+    private func withdrawSheet() {
+        guard employeeMode, employeeGate.sheet else {
+            record("synthetics_sheet", detail: sheetWithdrawn ? "withdrawn: ignored, already withdrawn" : "withdrawn: ignored, no sheet in force")
+            return
+        }
+        let before = sheetTurns
+        let audible = (employeeTurnFromSheet && employeeAudioWasQueued)
+            || (employeePlaybackFromSheet && !employeePlaybackText.isEmpty)
+        employeeGate.withdrawSheet()
+        sheetWithdrawn = true
+        if audible {
+            revokeEmployeeSpeech()
+            cutSpeech(at: now)
+            onFlush?()
+        }
+        live?.inform(sheetWithdrawnText)
+        record("synthetics_sheet", detail: "withdrawn after \(before) sheet turn\(before == 1 ? "" : "s")")
+    }
+
+    private func recordSheetTurn(_ detail: String) {
+        sheetTurns += 1
+        record("from_sheet", detail: detail)
+    }
+
     private func revokeEmployeeSpeech() {
         let pending = employeeFragments.isEmpty ? employeePlaybackText : employeeFragments
+        let fromSheet = employeeFragments.isEmpty ? employeePlaybackFromSheet : employeeTurnFromSheet
         if !pending.isEmpty {
             (brain as? EmployeeBrain)?.observe(.spoken(pending, played: false, cutAt: now))
         }
-        if employeeTurnFromSheet, !pending.isEmpty { record("from_sheet", detail: "(cut off) " + pending) }
+        if fromSheet, !pending.isEmpty { recordSheetTurn("(cut off) " + pending) }
         employeeFragments = ""
         employeePlaybackText = ""
+        employeePlaybackFromSheet = false
         employeeBlockedThisTurn = false
         employeeAudioWasQueued = false
         employeePlaybackGeneration += 1
@@ -2993,19 +3035,23 @@ public final class StandSession {
         let text = employeeFragments, generation = employeePlaybackGeneration
         let delay = max(0, playUntil - now)
         employeeFragments = ""
-        if employeeTurnFromSheet, !text.isEmpty {
-            // Said from the sheet, with no answer for this turn: kept apart in the log, and
-            // reaches the employee as spoken like every other turn.
-            record("from_sheet", detail: text)
-        }
+        // Said from the sheet, with no answer for this turn: kept apart in the log, and
+        // reaches the employee as spoken like every other turn. Logged once its playback has
+        // run out, so a turn cut while it still plays is logged cut off, not whole (stand#8).
+        let fromSheet = employeeTurnFromSheet
         employeeTurnFromSheet = false
         if !text.isEmpty, employeeAudioWasQueued, held == nil {
             employeePlaybackText = text
+            employeePlaybackFromSheet = fromSheet
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, !self.isClosed, self.employeePlaybackGeneration == generation else { return }
+                if fromSheet { self.recordSheetTurn(text) }
                 (self.brain as? EmployeeBrain)?.observe(.spoken(text, played: true, cutAt: nil))
                 self.employeePlaybackText = ""
+                self.employeePlaybackFromSheet = false
             }
+        } else if fromSheet, !text.isEmpty {
+            recordSheetTurn(text)
         }
         employeeAudioWasQueued = false
         employeeGate.voiceTurnEnded()
