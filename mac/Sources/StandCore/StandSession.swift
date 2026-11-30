@@ -480,6 +480,9 @@ public final class StandSession {
         let question: String
         var told = false // Stand has been told the answer is taking a moment, which answered its tool call
         var waitedLonger = false // the brain was at work on it when patience ran out, and was given a little longer
+        /// The connection was resumed while this was outstanding (stand#13). The resumed
+        /// conversation never saw the call, so its answer can't go back as a tool response.
+        var lostOnResume = false
     }
     private var brainActiveAt: Double? // when the brain last reached for something
     private var lookUps = [String: LookUp]() // questions the brain has not answered yet
@@ -1962,11 +1965,19 @@ public final class StandSession {
             // The answer played as written doesn't come through this connection, and plays on.
             if employeeMode { revokeEmployeeSpeech(keepingVerbatim: true) }
             record("reconnected", detail: why)
+            // The resume handle predates any tool call still outstanding (the service gives no
+            // handle while one is pending), so the new conversation never issued these ids.
+            for (id, lookUp) in lookUps.sorted(by: { $0.value.asked < $1.value.asked }) where !lookUp.lostOnResume {
+                lookUps[id]?.lostOnResume = true
+                record("lookup_lost_on_resume", detail: lookUp.question)
+            }
             turnOpenSince = nil
             releaseStart(why: "the connection was replaced")
             // Whatever the model was in the middle of saying is gone with the old connection.
             saidThisTurn = false
             if held?.opening == true { held = nil }
+        case .resumeRefused(let attempt, let reason):
+            record("resume_refused", detail: "attempt \(attempt): \(reason)")
         case .closed(let reason):
             finish(GeminiLive.explain(reason) ?? "the voice model ended the session: \(reason)")
         }
@@ -2020,7 +2031,7 @@ public final class StandSession {
     /// answered with that, so it can say so and move on.
     private func stillLooking(_ id: String) {
         if employeeMode { return } // No invented filler or fallback while the employee is thinking.
-        guard !isClosed, let lookUp = lookUps[id], !lookUp.told else { return }
+        guard !isClosed, let lookUp = lookUps[id], !lookUp.told, !lookUp.lostOnResume else { return }
         if !lookUp.waitedLonger, let active = brainActiveAt, active > lookUp.asked {
             lookUps[id]?.waitedLonger = true
             queue.asyncAfter(deadline: .now() + settings.lookUpPatienceAtWork) { [weak self] in self?.stillLooking(id) }
@@ -2036,6 +2047,12 @@ public final class StandSession {
 
     private func answerLookUp(_ id: String, _ answer: String, asked: Double, note: String?) {
         guard !isClosed, let lookUp = lookUps.removeValue(forKey: id) else { return } // answered already
+        if lookUp.lostOnResume {
+            // Dropped, not delivered: an id the resumed conversation never issued is not sent
+            // to it (stand#13). The answer's words are not logged here, only its length.
+            record("lookup_answer_after_resume", detail: String(format: "%.1f s: %d characters%@", now - asked, answer.count, note.map { " (\($0))" } ?? ""))
+            return
+        }
         if employeeMode {
             let hushedSince = hushedAt.map { $0 > asked } ?? false
             guard note == nil, !hushedSince, employeeGate.authorize(id) else {

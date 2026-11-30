@@ -31,6 +31,8 @@ enum SyntheticsProbe {
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        // stand#13: resuming after a goAway or a drop, against a scripted server.
+        if !(await ResumeProbe.checks()) && sheetFailure == nil { sheetFailure = StandError("Synthetics check failed: resume (see FAIL lines)") }
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
@@ -116,6 +118,55 @@ enum SyntheticsProbe {
         session.tell("A panel correction"); _ = session.log
         voice.emit(.heard("An unidentified person in the room")); _ = session.log
         try await wait("observations") { employee.observationCount >= 3 }
+
+        // R8 (stand#13): a look-up still outstanding when the connection is resumed. The resumed
+        // conversation never issued its id: no tool response goes to it, and both ends are logged.
+        do {
+            voice.emit(.lookUp(id: "r8", question: "slow: when did M2 ship?"))
+            voice.emit(.reconnected("fixture goAway"))
+            var waited = 0
+            while waited < 600, !session.log.contains(where: { $0.type == "lookup_answer_after_resume" }) {
+                try await Task.sleep(nanoseconds: 10_000_000); waited += 1
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let log = session.log
+            let lost = log.filter { $0.type == "lookup_lost_on_resume" }.map { $0.detail ?? "" }
+            let after = log.filter { $0.type == "lookup_answer_after_resume" }.map { $0.detail ?? "" }
+            let sent = voice.respondedIds.filter { $0 == "r8" }.count
+            let ok = lost == ["slow: when did M2 ship?"] && after.count == 1 && !after[0].contains("Aster") && after[0].contains("characters") && sent == 0
+            print("\(ok ? "PASS" : "FAIL") resume R8 look-up outstanding across a resume: tool responses to r8 \(sent), lost \(lost), answer after resume \(after)")
+            try check(ok, "R8: a look-up outstanding across a resume is logged and gets no tool response")
+        }
+
+        // R8n (stand#13): the same look-up across a resume without an employee brain. The answer
+        // is lost by design here too: no "still looking" and no answer goes to the resumed
+        // conversation, and both ends are logged.
+        do {
+            var plainSettings = settings
+            plainSettings.lookUpPatience = 0.3 // the resume comes first; the slow notice is due after it
+            let plainVoice = ProbeVoice(), plainBrain = ProbePlainBrain()
+            let plain = StandSession(root: scratch, label: "r8-plain-check", settings: plainSettings,
+                                     brainFactory: { plainBrain }, voiceFactory: { callback in plainVoice.callback = callback; return plainVoice },
+                                     voiceKey: { "fixture-no-provider-call" })
+            try await plain.open()
+            defer { plain.closeAndWait(reason: "fixture finished") }
+            try check(!plainVoice.employeeResponses, "R8n runs in non-employee mode")
+            plainVoice.emit(.lookUp(id: "r8n", question: "slow: when did M2 ship?"))
+            plainVoice.emit(.reconnected("fixture goAway"))
+            var waited = 0
+            while waited < 600, !plain.log.contains(where: { $0.type == "lookup_answer_after_resume" }) {
+                try await Task.sleep(nanoseconds: 10_000_000); waited += 1
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let log = plain.log
+            let lost = log.filter { $0.type == "lookup_lost_on_resume" }.map { $0.detail ?? "" }
+            let after = log.filter { $0.type == "lookup_answer_after_resume" }.map { $0.detail ?? "" }
+            let slow = log.filter { $0.type == "lookup_slow" }.count
+            let sent = plainVoice.respondedIds.filter { $0 == "r8n" }.count
+            let ok = lost == ["slow: when did M2 ship?"] && after.count == 1 && !after[0].contains("Aster") && after[0].contains("characters") && sent == 0 && slow == 0
+            print("\(ok ? "PASS" : "FAIL") resume R8n non-employee look-up across a resume: tool responses to r8n \(sent), slow notices \(slow), lost \(lost), answer after resume \(after)")
+            try check(ok, "R8n: without an employee, a look-up across a resume is logged and gets no tool response")
+        }
 
         // The same maintained session remains unrestricted when it has no employee brain.
         let ordinaryVoice = ProbeVoice(), ordinaryPlayed = Counter()
@@ -1289,6 +1340,20 @@ for raw in sys.stdin:
         func end(_ problem: String? = nil) { lock.lock(); let call = handlers.last; lock.unlock(); call?.end(problem) }
     }
 
+    /// A brain that is not an employee: Stand's own look-up path (non-employee mode).
+    private final class ProbePlainBrain: Brain {
+        var onAsk: (@Sendable (BrainAsk) async -> Bool)?
+        var onActivity: (@Sendable (String) -> Void)?
+        let summary = "fixture plain brain"
+        func start() async -> String? { nil }
+        func stop() {}
+        func giveUp() {}
+        func answer(_ question: String) async throws -> String {
+            try await Task.sleep(nanoseconds: question.contains("slow:") ? 1_000_000_000 : 50_000_000)
+            return "I am Aster, the engineer."
+        }
+    }
+
     private final class ProbeVoice: VoiceConnection {
         var callback: ((LiveEvent) -> Void)?
         var employeeResponses = false, askHuman = false
@@ -1310,6 +1375,7 @@ for raw in sys.stdin:
         }
         private var responded: [(id: String, answer: String, quietly: Bool)] = []
         var lookUpResponses: [(id: String, answer: String, quietly: Bool)] { lock.lock(); defer { lock.unlock() }; return responded }
+        var respondedIds: [String] { lock.lock(); defer { lock.unlock() }; return responded.map(\.id) }
         func respond(askHuman id: String, result: String, aloud: Bool) {}
         func respond(showPage id: String, result: String) {}
         func respond(scrollPage id: String, result: String) {}

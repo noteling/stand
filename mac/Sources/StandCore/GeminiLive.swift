@@ -30,6 +30,8 @@ public enum LiveEvent: Sendable {
     case scrollPage(id: String, direction: String)
     /// The connection was replaced by a new one that carries the same conversation.
     case reconnected(String)
+    /// One attempt to resume was refused (stand#13): which attempt, and the service's reason, verbatim.
+    case resumeRefused(attempt: Int, reason: String)
     /// What the service says it counted: tokens it was given (text and audio), tokens it
     /// produced, and tokens of thinking.
     case usage(promptText: Int, promptAudio: Int, responseAudio: Int, responseText: Int, thoughts: Int)
@@ -91,6 +93,40 @@ public struct Hearing: Equatable, Sendable {
     }
 }
 
+/// One WebSocket connection as GeminiLive uses it. A probe can put a scripted server in
+/// its place (stand#13); the app always uses URLSession's.
+@_spi(Probe) public protocol LiveSocket: AnyObject {
+    func resume()
+    func send(_ text: String)
+    func receive(_ completion: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void)
+    func cancel(with code: URLSessionWebSocketTask.CloseCode, reason: Data?)
+    var closeReason: Data? { get }
+}
+
+/// Makes the connections. The app's is `URLSessionLiveTransport`.
+@_spi(Probe) public protocol LiveTransport {
+    func socket(for url: URL) -> LiveSocket
+}
+
+final class URLSessionLiveTransport: LiveTransport {
+    private let urlSession = URLSession(configuration: .default)
+    func socket(for url: URL) -> LiveSocket {
+        let task = urlSession.webSocketTask(with: url)
+        task.maximumMessageSize = 32 * 1024 * 1024
+        return URLSessionLiveSocket(task)
+    }
+}
+
+final class URLSessionLiveSocket: LiveSocket {
+    private let task: URLSessionWebSocketTask
+    init(_ task: URLSessionWebSocketTask) { self.task = task }
+    func resume() { task.resume() }
+    func send(_ text: String) { task.send(.string(text)) { _ in } }
+    func receive(_ completion: @escaping (Result<URLSessionWebSocketTask.Message, Error>) -> Void) { task.receive(completionHandler: completion) }
+    func cancel(with code: URLSessionWebSocketTask.CloseCode, reason: Data?) { task.cancel(with: code, reason: reason) }
+    var closeReason: Data? { task.closeReason }
+}
+
 public final class GeminiLive: VoiceConnection {
     public static let microphoneRate = 16_000.0
     public static let speechRate = 24_000.0
@@ -101,12 +137,12 @@ public final class GeminiLive: VoiceConnection {
     static let showPageTool = "show_page"
     static let scrollPageTool = "scroll_page"
 
-    private let urlSession = URLSession(configuration: .default)
+    private let transport: LiveTransport
     private let onEvent: (LiveEvent) -> Void
     private let lock = NSLock()
 
     // Guarded by `lock`.
-    private var current: URLSessionWebSocketTask?
+    private var current: LiveSocket?
     private var retired = Set<ObjectIdentifier>()
     private var waitingForSetup = [ObjectIdentifier: CheckedContinuation<Void, Error>]()
     private var resumeHandle: String?
@@ -119,6 +155,13 @@ public final class GeminiLive: VoiceConnection {
 
     public init(onEvent: @escaping (LiveEvent) -> Void) {
         self.onEvent = onEvent
+        self.transport = URLSessionLiveTransport()
+    }
+
+    /// For probes only: connections come from `transport` instead of URLSession.
+    @_spi(Probe) public init(onEvent: @escaping (LiveEvent) -> Void, transport: LiveTransport) {
+        self.onEvent = onEvent
+        self.transport = transport
     }
 
     /// The two refusals a person can do something about, in words that say what. The
@@ -335,7 +378,7 @@ public final class GeminiLive: VoiceConnection {
     }
 
     public func close() {
-        let task = lock.withLock { () -> URLSessionWebSocketTask? in
+        let task = lock.withLock { () -> LiveSocket? in
             closed = true
             return current
         }
@@ -345,9 +388,8 @@ public final class GeminiLive: VoiceConnection {
     // MARK: Connections
 
     /// Opens a connection and returns once the server has accepted the setup.
-    private func open(resuming handle: String?) async throws -> URLSessionWebSocketTask {
-        let task = urlSession.webSocketTask(with: url)
-        task.maximumMessageSize = 32 * 1024 * 1024
+    private func open(resuming handle: String?) async throws -> LiveSocket {
+        let task = transport.socket(for: url)
         task.resume()
         var setup = self.setup
         setup["sessionResumption"] = handle.map { ["handle": $0] } ?? [String: Any]()
@@ -359,7 +401,15 @@ public final class GeminiLive: VoiceConnection {
         return task
     }
 
+    /// Waits before the second and third attempt to resume (stand#13).
+    static let resumeWaits: [Double] = [0.5, 1.0]
+
     /// Replaces the connection with a new one that resumes the same conversation.
+    /// The first attempt runs while the old connection still carries audio. If the service
+    /// refuses it for a reason `explain` doesn't recognise (it has refused a resume while the
+    /// old socket was open: "already connected to an existing client"), the old connection
+    /// is retired and cancelled and the same handle is tried again, up to three attempts in
+    /// all. The room is not heard from the cancel until a new connection is accepted.
     private func resume(because why: String) {
         let handle = lock.withLock { () -> String? in
             guard !resuming, !closed, let handle = resumeHandle else { return nil }
@@ -368,40 +418,74 @@ public final class GeminiLive: VoiceConnection {
         }
         guard let handle else { return }
         Task {
-            do {
-                let fresh = try await open(resuming: handle)
-                let (old, midUtterance) = lock.withLock { () -> (URLSessionWebSocketTask?, Bool) in
-                    let old = current
-                    if let old { retired.insert(ObjectIdentifier(old)) }
-                    current = fresh
-                    resuming = false
-                    return (old, someoneSpeaking)
+            var attempt = 0
+            var oldCancelledAt: Date?
+            while true {
+                attempt += 1
+                do {
+                    let fresh = try await open(resuming: handle)
+                    let swapped = lock.withLock { () -> (old: LiveSocket?, midUtterance: Bool)? in
+                        resuming = false
+                        if closed { return nil }
+                        let old = current
+                        if let old { retired.insert(ObjectIdentifier(old)) }
+                        current = fresh
+                        return (old, someoneSpeaking)
+                    }
+                    guard let swapped else { fresh.cancel(with: .normalClosure, reason: nil); return }
+                    // Someone is in the middle of speaking: the new connection has to be told, or
+                    // it takes the rest of what they say for nothing.
+                    if swapped.midUtterance { send(["realtimeInput": ["activityStart": [String: Any]()]], on: fresh) }
+                    swapped.old?.cancel(with: .goingAway, reason: nil)
+                    var detail = why
+                    if attempt > 1 {
+                        detail += "; attempt \(attempt)"
+                        if let oldCancelledAt { detail += String(format: ", %.1f s without a connection", Date().timeIntervalSince(oldCancelledAt)) }
+                    }
+                    onEvent(.reconnected(detail))
+                    return
+                } catch {
+                    let reason = String(describing: error)
+                    onEvent(.resumeRefused(attempt: attempt, reason: reason))
+                    let recognised = reason == Self.outOfCredit || reason == Self.keyRefused
+                    let waits = Self.resumeWaits
+                    if recognised || attempt > waits.count {
+                        let alreadyClosed = lock.withLock { () -> Bool in
+                            resuming = false
+                            let was = closed
+                            closed = true
+                            return was
+                        }
+                        if !alreadyClosed { onEvent(.closed("the connection could not be resumed after \(why): \(error)")) }
+                        return
+                    }
+                    // The old connection may be what the service objects to: retire it first.
+                    let old = lock.withLock { () -> LiveSocket? in
+                        guard let old = current else { return nil }
+                        retired.insert(ObjectIdentifier(old))
+                        current = nil
+                        return old
+                    }
+                    if let old { old.cancel(with: .goingAway, reason: nil); oldCancelledAt = Date() }
+                    try? await Task.sleep(nanoseconds: UInt64(waits[attempt - 1] * 1_000_000_000))
+                    let stop = lock.withLock { () -> Bool in
+                        if closed { resuming = false; return true }
+                        return false
+                    }
+                    if stop { return }
                 }
-                // Someone is in the middle of speaking: the new connection has to be told, or
-                // it takes the rest of what they say for nothing.
-                if midUtterance { send(["realtimeInput": ["activityStart": [String: Any]()]], on: fresh) }
-                old?.cancel(with: .goingAway, reason: nil)
-                onEvent(.reconnected(why))
-            } catch {
-                let alreadyClosed = lock.withLock { () -> Bool in
-                    resuming = false
-                    let was = closed
-                    closed = true
-                    return was
-                }
-                if !alreadyClosed { onEvent(.closed("the connection could not be resumed after \(why): \(error)")) }
             }
         }
     }
 
-    private func send(_ message: [String: Any], on task: URLSessionWebSocketTask? = nil) {
+    private func send(_ message: [String: Any], on task: LiveSocket? = nil) {
         guard let task = task ?? lock.withLock({ current }),
               let data = try? JSONSerialization.data(withJSONObject: message),
               let text = String(data: data, encoding: .utf8) else { return }
-        task.send(.string(text)) { _ in }
+        task.send(text)
     }
 
-    private func receive(on task: URLSessionWebSocketTask) {
+    private func receive(on task: LiveSocket) {
         task.receive { [weak self] result in
             guard let self else { return }
             switch result {
@@ -420,7 +504,7 @@ public final class GeminiLive: VoiceConnection {
         }
     }
 
-    private func ended(_ task: URLSessionWebSocketTask, _ reason: String) {
+    private func ended(_ task: LiveSocket, _ reason: String) {
         enum Outcome { case ignore, failedToStart(CheckedContinuation<Void, Error>), tryResume, closed }
         let outcome = lock.withLock { () -> Outcome in
             let id = ObjectIdentifier(task)
@@ -440,7 +524,7 @@ public final class GeminiLive: VoiceConnection {
         }
     }
 
-    private func handle(_ data: Data, from task: URLSessionWebSocketTask) {
+    private func handle(_ data: Data, from task: LiveSocket) {
         guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let id = ObjectIdentifier(task)
 
@@ -453,7 +537,10 @@ public final class GeminiLive: VoiceConnection {
            update["resumable"] as? Bool == true, let handle = update["newHandle"] as? String, !handle.isEmpty {
             lock.withLock { resumeHandle = handle }
         }
-        if message["goAway"] != nil { resume(because: "the server announced it would disconnect") }
+        if let goAway = message["goAway"] {
+            let timeLeft = (goAway as? [String: Any])?["timeLeft"] as? String
+            resume(because: "the server announced it would disconnect" + (timeLeft.map { " (time left \($0))" } ?? ""))
+        }
         if let usage = message["usageMetadata"] as? [String: Any] {
             // Counts come by kind of content where the service gives them, and as one number where it does not.
             func count(_ key: String, _ modality: String) -> Int {
