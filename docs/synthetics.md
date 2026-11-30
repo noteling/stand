@@ -56,7 +56,9 @@ spoken fallback. Losing the employee connection ends the voice session.
 `brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)
 asks the employee, before the voice connects, for a short sheet of stable facts it is willing to have
 spoken without a re-check (`prompts/synthetics-sheet-request.txt`; NONE means no sheet). Stand waits
-up to 45 s for it and goes on without a sheet if none comes; a sheet longer than 1500 characters, or
+up to 45 s for it and goes on without a sheet if none comes; the run logs `synthetics_sheet` with
+which happened: `none: no sheet after 45 s` when the wait ran out, or `none: the sheet request failed
+after N s: <what failed>` when the request failed sooner; a sheet longer than 1500 characters, or
 one that starts with NONE or NOT FOUND, is dropped. With a sheet, the guarantee above changes in one
 way: a voice turn may also play while no look-up is outstanding, that is, while the employee is not
 answering anything. The code does not check what such a turn says or when it is said; only the voice

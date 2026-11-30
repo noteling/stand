@@ -678,14 +678,21 @@ public final class StandSession {
             // The gate is queue state: a withdrawal that comes while the request is outstanding
             // (or in the same read as its answer) is latched there, and the answer installs no sheet.
             queue.sync { sheetAskOutstanding = true }
-            let said = await Self.within(settings.sheetSeconds) { try? await employee.answer(ask, purpose: "sheet") }
+            // A request that failed is logged as failed, with what failed, apart from one that ran out of time (stand#7).
+            let said = await Self.within(settings.sheetSeconds) { () -> Result<String, StandError>? in
+                do { return .success(try await employee.answer(ask, purpose: "sheet")) }
+                catch { return .failure(StandError("\(error)")) }
+            }
             var written: String?
-            if case .some(.some(let text)) = said {
+            switch said {
+            case .some(.some(.success(let text))):
                 written = Self.acceptedSheet(text)
                 sheetNote = written == nil ? "none: the employee wrote NONE, nothing, or more than \(Self.sheetLimit) characters"
                     : String(format: "%.1f s, %d characters", now - asked, written!.count)
-            } else {
-                if said == nil { employee.giveUp() }
+            case .some(.some(.failure(let problem))):
+                sheetNote = String(format: "none: the sheet request failed after %.1f s: ", now - asked) + problem.description
+            default: // the wait ran out; the request is still with the employee
+                employee.giveUp()
                 sheetNote = String(format: "none: no sheet after %.0f s", settings.sheetSeconds)
             }
             let withdrawnFirst = queue.sync { () -> Bool in
