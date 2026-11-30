@@ -155,7 +155,7 @@ enum ResumeProbe {
                 let ok = events.reconnected.count == 1 && events.closed.isEmpty && s.count == 3 && s[0].cancelled
                     && handles(server) == ["h1", "h1"] && s[2].sentContains("\"realtimeInput\"") && !s[1].sentContains("\"realtimeInput\"")
                     && events.refused.count == 1 && events.refused[0].0 == 1 && events.refused[0].1.contains(alreadyConnected)
-                report("R1 goAway refused while old open, then accepted", ok, describe(server, events) + ", microphone on 3: \(s[2].sentContains("\"realtimeInput\"")), on 2: \(s[1].sentContains("\"realtimeInput\""))")
+                report("R1 goAway refused while old open, then accepted", ok, describe(server, events) + ", microphone on 3: \(s.count > 2 && s[2].sentContains("\"realtimeInput\"")), on 2: \(s.count > 1 && s[1].sentContains("\"realtimeInput\""))")
                 live.close()
             }
             // R2: the connection drops; the first resume is refused, the second accepted.
