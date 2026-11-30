@@ -84,6 +84,27 @@ ends the meeting: a duplicate, one with no sheet in force (setting off, NONE, no
 one naming another meeting or none are each logged as ignored and change nothing else. Floor does not send the line yet; until
 its side ships (Codex owns it, after #130) this path is dormant.
 
+### Meeting language (opt-in)
+
+`brain.json` `"syntheticsLanguage": "en-US"` (a BCP-47 code; empty or absent by default, and a value
+that isn't a code is ignored) says what language the meeting is in. Only an employee's voice uses it;
+ordinary Stand, and an employee's voice without it, send the same setup and instructions as before.
+With it the voice's instructions get one paragraph (`prompts/synthetics-voice-language.md`): the
+meeting is in that language, hear and speak it, write every `look_it_up` question in it, and a word
+that sounds like the employee's name is probably the name. The input transcription is set up with the
+code as `languageCodes` and the employee's name and aliases as `customVocabulary`. The run logs
+`synthetics_language` with the code, the language and those words. In employee mode each fragment of
+the room's speech is logged `heard_language` with the language code the service gave it, setting or
+not, so a run can count what language each heard line was taken as. The room's words still reach the
+employee unchanged, as heard lines.
+
+What the service does with this is known only from live runs. Its documentation says a native-audio
+model like `gemini-3.8-live` takes no `speechConfig.languageCode` and that the system instruction is the
+way to restrict the language it speaks; `customVocabulary` is documented for this model; `languageCodes`
+is in the API's schema, but language selection is documented only for the transcription model, so this
+model may refuse it, ignore it, or honour it. Meeting terms (a project called M2) aren't given: Stand has
+no source for them, and a list made for a test would only make the test pass.
+
 The voice may deliver the employee's response naturally, without adding claims or promises. The
 playback gate checks provenance and lifecycle; it cannot prove semantic fidelity inside a permitted
 turn. Live voice paraphrasing, ASR accuracy and real audio need their own evaluation. Durable promises
