@@ -182,7 +182,7 @@ public enum Project {
     /// the lines of the talk that name pages are left out: Stand should not read of pages nobody will see.
     public static func instructions(root: URL, talk: String = "talks/introducing-stand.md", brief: String = "", canLookUp: Bool = false,
                                     notesOutline: String? = nil, canAskHuman: Bool = false, screen: Bool = false,
-                                    identity: EmployeeVoiceIdentity? = nil, sheet: String? = nil) throws -> String {
+                                    identity: EmployeeVoiceIdentity? = nil, sheet: String? = nil, language: String? = nil) throws -> String {
         if let identity {
             guard talk.isEmpty else { throw StandError("Synthetics mode currently joins a discussion; choose Attend, without a prepared Stand talk.") }
             let voice = try read("prompts/synthetics-voice.md", root: root)

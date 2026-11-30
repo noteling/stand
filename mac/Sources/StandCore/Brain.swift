@@ -62,6 +62,10 @@ public struct BrainSettings {
     /// Synthetics mode only, off by default: before connecting, ask the employee for a short
     /// sheet of stable facts its voice may say without a fresh look-up (Stand #5 trial).
     public var syntheticsSheet = false
+    /// Synthetics mode only, off (empty) by default: the meeting's language as a BCP-47 code such
+    /// as "en-US". The voice is told the meeting is in it, and the room's speech is transcribed
+    /// with it as a hint and the employee's names as words to listen for (stand#6 rerun).
+    public var syntheticsLanguage = ""
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
     /// A file of MCP servers for the brain, in Claude Code's own format ({"mcpServers": {…}}),
@@ -119,6 +123,7 @@ public struct BrainSettings {
             settings.sources = (json["sources"] as? [[String: Any]] ?? []).map { $0.compactMapValues { $0 as? String } }
             if let limit = json["docsStuffLimitChars"] as? Int, limit >= 0 { settings.docsStuffLimitChars = limit }
             settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
+            // STUB: syntheticsLanguage not read yet
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup

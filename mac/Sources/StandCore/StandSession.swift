@@ -830,7 +830,7 @@ public final class StandSession {
         let memory = settings.memory(instructionsCharacters: instructions.count)
         try await live.connect(apiKey: key, instructions: instructions, model: model, voice: voice, lookUp: lookUpTool, quiet: quietTool, askHuman: askHumanTool,
                                showPage: showPageTool, scrollPage: scrollPageTool, floor: !attending, marksActivity: settings.marksActivity, context: memory,
-                               employeeResponses: employeeMode)
+                               employeeResponses: employeeMode, hearing: nil)
 
         try queue.sync {
             t0 = Date() // session time counts from the moment the voice model is connected
@@ -1816,7 +1816,7 @@ public final class StandSession {
         guard !isClosed else { return }
         switch event {
         case .audio(let pcm): standAudio(pcm)
-        case .heard(let text):
+        case .heard(let text, _):
             (brain as? EmployeeBrain)?.observe(.heard(text))
             addTranscript(.room, text)
         case .said(let text):
