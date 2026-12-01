@@ -95,6 +95,16 @@ cp Resources/brain.default.json "$D/brain.json"
 cp Resources/home-README.md "$D/README.md"
 cp "$REPO/LICENSE" "$REPO/NOTICE" "$APP/Contents/Resources/"
 find "$D" -name ".DS_Store" -delete
+# Everyone on the other Mac must be able to read and open what is inside, whatever the umask was here
+# when the repo was checked out or these were copied: folders and programs 755, every other file 644.
+# Again after signing and stapling, which write files of their own under the umask. Modes are not part
+# of the signature, and it is checked again afterwards.
+open_modes() {
+  find "$APP" -type d -exec chmod 755 {} +
+  find "$APP" -type f -perm -u+x -exec chmod 755 {} +
+  find "$APP" -type f ! -perm -u+x -exec chmod 644 {} +
+}
+open_modes
 
 echo "== signing"
 if [ -n "$DEVID" ]; then
@@ -123,10 +133,13 @@ if [ "$NOTARIZE" = 1 ]; then
   rm "$DIST/Stand.zip"
   NOTARIZED="yes"
 fi
+open_modes
+codesign --verify --strict "$APP"
 
 echo "== making $DMG"
 STAGE="$(mktemp -d)"
-cp -R "$APP" "$STAGE/"
+chmod 755 "$STAGE"
+ditto "$APP" "$STAGE/Stand.app"   # unlike cp -R, keeps the modes set above whatever the umask
 ln -s /Applications "$STAGE/Applications"
 {
   echo "$TITLE"
@@ -173,6 +186,7 @@ ln -s /Applications "$STAGE/Applications"
   echo "Stand is open source under the Apache License 2.0. The licence is inside the app, in"
   echo "Stand.app/Contents/Resources."
 } > "$STAGE/Read me first.txt"
+chmod 644 "$STAGE/Read me first.txt"
 rm -f "$DMG"
 hdiutil create -volname "Stand" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
