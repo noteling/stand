@@ -198,8 +198,7 @@ Checked from the packaged app on this Mac, pointed at an empty folder as its own
 
 ### Sitting in a discussion
 
-Stand can also provide voice and turn timing for a continuing Synthetics employee, which owns the substantive
-answers and commitments. This is an explicit optional mode; see [Synthetics integration](docs/synthetics.md).
+Stand can also be the voice of someone else's mind in a discussion: see "Speaking for a Synthetics employee" below.
 
 Stand does not have to give a talk. With **None: join the discussion** chosen, it is one of the people in the meeting. It listens, and most of the time it says nothing, as anyone in a meeting does.
 
@@ -242,6 +241,22 @@ $BIN --rehearse poc/heckler/talk-memory.json --context-tokens 6500 --context-kee
 A line of a script can also name what Stand must not say after it (`mustNotSay`): the pushback script uses it to catch an overruled point coming back.
 
 How these went is under "Status" below. All of it is with the Mac's synthetic voices. No person has spoken to Stand in a discussion yet, and it has not been run out loud.
+
+### Speaking for a Synthetics employee
+
+Stand can sit in a discussion as the voice of a Synthetics employee: an AI colleague with its own memory and work, run by [Synthetics](https://github.com/noteling/synthetic). The employee decides everything that is said and promised; Stand listens, keeps the turns, and says only what the employee answered. The brief is still needed: it goes to the employee as what the meeting is for. Stand's notes, its brain and its prompter are not used. If the employee can't be reached, Stand doesn't speak for it: the meeting ends rather than turning into ordinary Stand.
+
+It is off unless `brain.json` sets it up, and it has so far run only with scripted voices, never in a real call. [docs/synthetics.md](docs/synthetics.md) says how to connect an employee and exactly what each setting below does.
+
+- Every answer is the employee's, asked for at the moment it is needed, so an answer comes a few seconds after the question.
+- If someone speaks before an answer is said, that answer is never played late. The voice is told nothing was said, and asks the employee again if the room still wants it.
+- If a second question comes while the employee is still answering the first, the newer one is asked and the older answer is dropped.
+
+Three more settings go with it, each off unless set:
+
+- **The meeting's language** (`syntheticsLanguage`, for example `"en-US"`): the voice hears and speaks that language and listens for the employee's name. Without it, in test runs an English question came out in Spanish three times in ten.
+- **Answers played as written** (`syntheticsVerbatim`): the room hears the employee's answer word for word, in Stand's voice, instead of retold by the voice model, which in test runs sometimes dropped or reversed what the employee said. Only formatting marks are taken out; a long answer is spoken whole.
+- **A meeting sheet** (`syntheticsSheet`, experimental): before the meeting the employee writes a few facts the voice may say without asking it again. The employee can take the sheet back during the meeting, and after a remark the voice let pass in silence, Stand stops speaking from the sheet until the employee has answered a new question. Only scripted voices have run it.
 
 ### The prompter
 
@@ -606,6 +621,15 @@ npm run heckler -- --provider gemini --script heckler/junk.json      # one minut
 STAND_TALK=poc/heckler/short-talk.md npm run heckler -- --provider gemini --script heckler/ending.json   # one minute: the end of a talk
 node src/listen.js runs/<run>/stand.wav --from 30 --to 32            # ask a model what a stretch of audio says
 ```
+
+### Status (2026-12-01, a third version: 0.3.0)
+
+Version 0.3.0 is everything since 0.2.0: ten pull requests, built from 2026-11-19 to 2026-11-30. Nearly all of it is for one new, optional use, Stand as the voice of a Synthetics employee (see "Speaking for a Synthetics employee").
+
+- **For every meeting:** the voice service ends a connection on a schedule and Stand resumes it. The first time that happened in a live meeting (2026-11-30), the service refused the resume while the old connection was still open, and the meeting closed. Stand now closes the old connection and tries again, up to three times, and keeps each refusal in the run's record. Checked against a scripted server only; no live meeting has resumed with it yet.
+- **For an employee's voice:** the employee answers everything; the meeting's language; answers played as written; the meeting sheet, its withdrawal and its pause; a newer question replacing an older one; and asking again when the room spoke over an answer. All of it is off unless `brain.json` turns it on.
+- **Unchanged for everyone else:** without an employee, a talk or a discussion gives the voice the same instructions as 0.2.0, byte for byte, in all 128 combinations of settings that `mac/scripts/check-synthetics-compat.py --base v0.2.0` tries.
+- **Not checked:** the Mac app has not sat in a real call. An employee's voice has run only with scripted voices, and so has the sheet. Two things a voice might do have not happened in any run yet: asking again at once, in the middle of its own turn, and the sheet coming back after a pause. A question still waiting for its answer when the connection is resumed is dropped, not said; this has not been seen in a run (stand#14). Hearing and speaking under the signature a download carries are not checked, as for 0.2.0.
 
 ### Status (2026-11-16, a second version to download)
 
