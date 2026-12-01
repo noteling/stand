@@ -60,7 +60,7 @@ enum SyntheticsProbe {
         try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: scratch) }
         for name in ["identity", "prompts", "talks"] {
-            try manager.createSymbolicLink(at: scratch.appendingPathComponent(name), withDestinationURL: root.appendingPathComponent(name))
+            try manager.createSymbolicLink(at: scratch.appendingPathComponent(name), withDestinationURL: Project.file(name, root: root))
         }
         let employee = ProbeEmployee(), voice = ProbeVoice(), played = Counter()
         let humanQuestions = Counter()
@@ -223,7 +223,7 @@ enum SyntheticsProbe {
 
         // Instructions: byte-identical without a sheet; with one, the sheet and its limits.
         let identity = EmployeeVoiceIdentity(name: "Aster", persona: "You are Aster, an engineer.", aliases: ["A"])
-        let expected = try String(contentsOf: root.appendingPathComponent("prompts/synthetics-voice.md"), encoding: .utf8)
+        let expected = try String(contentsOf: Project.file("prompts/synthetics-voice.md", root: root), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "{name}", with: "Aster").replacingOccurrences(of: "{persona}", with: "You are Aster, an engineer.")
             .replacingOccurrences(of: "{aliases}", with: "A")
@@ -234,7 +234,7 @@ enum SyntheticsProbe {
         try check(with.contains("Never make a commitment, promise, or agreement to an action")
                   && with.contains("always go through `look_it_up`")
                   && with.contains("While a `look_it_up` call is outstanding, do not speak from the sheet"), "sheet: commitments always go through the employee")
-        let request = try String(contentsOf: root.appendingPathComponent("prompts/synthetics-sheet-request.txt"), encoding: .utf8)
+        let request = try String(contentsOf: Project.file("prompts/synthetics-sheet-request.txt", root: root), encoding: .utf8)
         try check(request.contains("without a re-check") && request.contains("Leave out commitments")
                   && request.contains("answer only NONE"), "sheet request: spoken unchecked, stable facts only, NONE allowed")
 
@@ -244,7 +244,7 @@ enum SyntheticsProbe {
         try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: scratch) }
         for name in ["identity", "prompts", "talks"] {
-            try manager.createSymbolicLink(at: scratch.appendingPathComponent(name), withDestinationURL: root.appendingPathComponent(name))
+            try manager.createSymbolicLink(at: scratch.appendingPathComponent(name), withDestinationURL: Project.file(name, root: root))
         }
         try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json"))
         let employee = ProbeEmployee(), voice = ProbeVoice(), played = Counter()
@@ -301,7 +301,7 @@ enum SyntheticsProbe {
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
             defer { try? manager.removeItem(at: scratch) }
             for dir in ["identity", "prompts", "talks"] {
-                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
             }
             try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json"))
             let employee = ProbeEmployee(), voice = ProbeVoice(), played = Counter()
@@ -513,7 +513,7 @@ enum SyntheticsProbe {
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
             defer { try? manager.removeItem(at: scratch) }
             for dir in ["identity", "prompts", "talks"] {
-                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
             }
             var settings = StandSession.Settings()
             settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
@@ -784,7 +784,7 @@ enum SyntheticsProbe {
             if !ok { failed.append(name) }
         }
         func text(_ name: String) -> String {
-            ((try? String(contentsOf: root.appendingPathComponent("prompts/" + name), encoding: .utf8)) ?? "(no prompts/\(name))")
+            ((try? String(contentsOf: Project.file("prompts/" + name, root: root), encoding: .utf8)) ?? "(no prompts/\(name))")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let pausedText = text("synthetics-sheet-paused.txt"), resumedText = text("synthetics-sheet-resumed.txt")
@@ -946,7 +946,7 @@ enum SyntheticsProbe {
             scratch = manager.temporaryDirectory.appendingPathComponent("stand-withdraw-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
             for dir in ["identity", "prompts", "talks"] {
-                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
             }
             if sheetSetting { try Data("{\"syntheticsSheet\": true}\n".utf8).write(to: scratch.appendingPathComponent("brain.json")) }
             let employee = ProbeEmployee(); employee.sheetText = sheetText; prepare(employee)
@@ -1006,7 +1006,7 @@ enum SyntheticsProbe {
             if !ok { failed.append(name) }
         }
         let pcm = 4800, long = 240_000 // 0.1 s and 5 s of speech at 24 kHz
-        let withdrawnText = ((try? String(contentsOf: root.appendingPathComponent("prompts/synthetics-sheet-withdrawn.txt"), encoding: .utf8))
+        let withdrawnText = ((try? String(contentsOf: Project.file("prompts/synthetics-sheet-withdrawn.txt", root: root), encoding: .utf8))
             ?? "(no prompts/synthetics-sheet-withdrawn.txt)").trimmingCharacters(in: .whitespacesAndNewlines)
 
         // The gate itself: no way back to sheet mode; an answered turn still plays.
@@ -1360,7 +1360,7 @@ enum SyntheticsProbe {
             let scratch = manager.temporaryDirectory.appendingPathComponent("stand-hearing-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
             for dir in ["identity", "prompts", "talks"] {
-                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
             }
             if let settingsJSON { try Data(settingsJSON.utf8).write(to: scratch.appendingPathComponent("brain.json")) }
             let voice = ProbeVoice()
@@ -1447,7 +1447,7 @@ enum SyntheticsProbe {
 
         // 2. Instructions: off, today's; on, only the relay sentence replaced, with a language and a sheet after it as before.
         let identity = EmployeeVoiceIdentity(name: "Aster", persona: "You are Aster, an engineer.", aliases: ["A"])
-        let replacement = try String(contentsOf: root.appendingPathComponent("prompts/synthetics-voice-verbatim.md"), encoding: .utf8)
+        let replacement = try String(contentsOf: Project.file("prompts/synthetics-voice-verbatim.md", root: root), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let off = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English")
         let offDefault = try Project.instructions(root: root, talk: "", identity: identity, sheet: "Aster works on Larch.", language: "English", verbatim: false)
@@ -1465,7 +1465,7 @@ enum SyntheticsProbe {
             try manager.createDirectory(at: edited.appendingPathComponent("prompts"), withIntermediateDirectories: true)
             defer { try? manager.removeItem(at: edited) }
             for name in ["synthetics-voice.md", "synthetics-voice-verbatim.md"] {
-                var text = try String(contentsOf: root.appendingPathComponent("prompts/" + name), encoding: .utf8)
+                var text = try String(contentsOf: Project.file("prompts/" + name, root: root), encoding: .utf8)
                 if name == "synthetics-voice.md" { text = text.replacingOccurrences(of: Project.relaySentence, with: "If the employee answers, say it.") }
                 try text.write(to: edited.appendingPathComponent("prompts/" + name), atomically: true, encoding: .utf8)
             }
@@ -1502,7 +1502,7 @@ enum SyntheticsProbe {
             let scratch = manager.temporaryDirectory.appendingPathComponent("stand-verbatim-" + UUID().uuidString, isDirectory: true)
             try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
             for dir in ["identity", "prompts", "talks"] {
-                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: root.appendingPathComponent(dir))
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
             }
             if let settingsJSON { try Data(settingsJSON.utf8).write(to: scratch.appendingPathComponent("brain.json")) }
             let voice = ProbeVoice(), played = Counter()
