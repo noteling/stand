@@ -54,6 +54,8 @@ public protocol VoiceConnection: AnyObject {
     func nudge(_ text: String)
     func inform(_ text: String)
     func respond(lookUp id: String, answer: String, quietly: Bool)
+    /// The same with INTERRUPT scheduling: the voice model's turn in progress gives way to it (stand#18).
+    func interrupt(lookUp id: String, answer: String)
     func respond(askHuman id: String, result: String, aloud: Bool)
     func respond(showPage id: String, result: String)
     func respond(scrollPage id: String, result: String)
@@ -344,6 +346,17 @@ public final class GeminiLive: VoiceConnection {
             "name": Self.lookUpTool,
             "response": ["result": answer],
             "scheduling": quietly ? "SILENT" : "WHEN_IDLE",
+        ]]]])
+    }
+
+    /// The brain's answer to a `lookUp`, INTERRUPT: the voice model's turn in progress stops for it.
+    /// Stand sends it only when that turn has been blocked and nothing of it was heard (stand#18).
+    public func interrupt(lookUp id: String, answer: String) {
+        send(["toolResponse": ["functionResponses": [[
+            "id": id,
+            "name": Self.lookUpTool,
+            "response": ["result": answer],
+            "scheduling": "INTERRUPT",
         ]]]])
     }
 

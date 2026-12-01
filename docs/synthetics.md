@@ -71,6 +71,16 @@ model; `lookup_answer_overtaken` logs its length and `lookup_reask_prompt` the q
 permit already lost to a note keeps the quiet response. With the sheet in force, a turn the voice model
 takes on that prompt may play from the sheet, as any idle turn may.
 
+If a turn of the voice model's own was blocked while the call was outstanding, its history holds that
+turn as said, so the prompt adds "Nothing you said yourself since then was heard either." after the
+first sentence. If that blocked turn is still in progress when the answer lands, with none of it played
+and nothing of Stand's still being heard, the prompt goes `INTERRUPT` so the voice gets it at once;
+otherwise `WHEN_IDLE`. Right after `lookup_reask_prompt` (detail: the question,
+unchanged) comes `lookup_reask_scheduling`, detail `INTERRUPT; blocked since call: yes` or
+`WHEN_IDLE; blocked since call: yes|no`. A turn is never told it was blocked at the moment it is blocked (a limit: it may still finish its
+sentence before the prompt comes). How the service treats `INTERRUPT` on a `BLOCKING` call is unproven;
+if it errors or closes the session, the fallback is the added sentence alone.
+
 ### Opt-in meeting sheet (trial)
 
 `brain.json` `"syntheticsSheet": true` (off by default; without it everything above holds unchanged)
@@ -103,6 +113,19 @@ never gets it, and the run logs `withdrawn before the sheet was in force`. A `sh
 ends the meeting: a duplicate, one with no sheet in force (setting off, NONE, no sheet in time), and
 one naming another meeting or none are each logged as ignored and change nothing else. Floor does not send the line yet; until
 its side ships (Codex owns it, after #130) this path is dormant.
+
+A sheet fact the room has contradicted is never to be said from the sheet (stand#21). The sheet
+instructions say so, and Stand also pauses sheet turns when a room turn passes with nothing said: once
+someone has spoken and the voice then calls `nothing_to_say` with no sound and no look-up since that
+speech, no sheet turn plays until the employee answers a question asked after the pause. By then the
+employee has had every heard line before that question and could have withdrawn the sheet. The voice
+is told when the pause starts (`prompts/synthetics-sheet-paused.txt`) and when it ends
+(`prompts/synthetics-sheet-resumed.txt`), and the run logs `sheet_paused` (detail: the reason, `kept_quiet room
+turn`) and `sheet_resumed` (detail: the call id that ended it); a resume refused because the sheet was
+withdrawn logs nothing new. An answer to a question asked before the pause, a failed or
+timed-out look-up, and a superseded one don't end it; a withdrawal ends it for good. Not covered: a
+correction folded into a turn the voice does answer, since the gate can't see content. How often the
+pause fires in real chatter is unmeasured; in the kit it fired in 1 of 40 sessions.
 
 ### Meeting language (opt-in)
 
