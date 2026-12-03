@@ -60,7 +60,7 @@ def main():
     current.mkdir()
     names = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard"], cwd=root, text=True)
     for name in names.splitlines():
-        if not (name.startswith(("mac/Sources/", "identity/", "prompts/", "talks/")) or name == "mac/Package.swift"):
+        if not (name.startswith(("mac/Sources/", "mac/Checks/", "identity/", "prompts/", "talks/")) or name == "mac/Package.swift"):
             continue
         source = root / name
         if not source.is_file():
@@ -71,8 +71,8 @@ def main():
     for tree in (original, current):
         package = tree / "mac/Package.swift"
         text = package.read_text()
-        anchor = '.executableTarget(name: "Stand", dependencies: ["StandCore"], path: "Sources/Stand"),'
-        if anchor not in text:
+        anchor = next((line for line in text.splitlines() if '.executableTarget(name: "Stand",' in line), None)
+        if anchor is None:
             raise RuntimeError("Package layout changed; update the compatibility driver")
         package.write_text(text.replace(anchor, anchor + '\n        .executableTarget(name: "InstructionsCheck", dependencies: ["StandCore"]),'))
         helper = tree / "mac/Sources/InstructionsCheck/main.swift"

@@ -1,4 +1,5 @@
 import Foundation
+import StandAvatar
 import CoreFoundation
 
 /// One Floor attach process per meeting. The employee home remains owned by Synthetics;
@@ -220,7 +221,15 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                       let text = line["persona"] as? String, !text.isEmpty else {
                     fail("The employee meeting did not supply its identity."); return
                 }
-                persona = EmployeeVoiceIdentity(name: name, persona: text, aliases: line["aliases"] as? [String] ?? [])
+                // Appearance is optional so existing Floor versions still connect. A malformed
+                // visual preference cannot change the employee or break its voice connection.
+                let appearance: AvatarAppearance
+                if let raw = line["appearance"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: raw),
+                   let value = try? AvatarAppearance.decode(data) {
+                    appearance = value
+                } else { appearance = .default }
+                persona = EmployeeVoiceIdentity(name: name, persona: text, aliases: line["aliases"] as? [String] ?? [],
+                                                role: line["role"] as? String ?? "", appearance: appearance)
                 let waiters = starting; starting = []; waiters.forEach { $0.resume(returning: nil) }
             case "answer":
                 guard let request = pending, line["id"] as? String == request.id else { continue }

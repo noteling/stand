@@ -18,7 +18,7 @@ import StandCore
 /// --raw turns macOS voice processing (its echo cancellation) off; --no-system-audio turns
 /// the system audio tap off. Both exist to show what each contributes.
 enum Probe {
-    static let modes = ["connect", "selfhear", "otherapp", "tap", "brain", "sources", "doctor", "report", "marker", "spend", "prompter", "prepare", "voice", "screen", "page", "watch", "ear", "synthetics"]
+    static let modes = ["connect", "selfhear", "otherapp", "tap", "brain", "sources", "doctor", "report", "marker", "spend", "prompter", "prepare", "voice", "screen", "page", "watch", "ear", "synthetics", "camera-output"]
 
     static func run(mode: String, arguments args: [String]) async throws {
         guard modes.contains(mode) else {
@@ -26,6 +26,10 @@ enum Probe {
         }
         if mode == "synthetics" {
             try await SyntheticsProbe.run(arguments: args, root: Project.root())
+            return
+        }
+        if mode == "camera-output" {
+            print(try await VirtualCameraController.checkOutput())
             return
         }
         if mode == "doctor" {

@@ -13,6 +13,7 @@ fi
 echo "$OUT" | grep -E 'warning' | head -5 || true
 BIN=".build/$CONFIG/Stand"
 [ -x "$BIN" ] || { echo "build failed: $BIN missing"; exit 1; }
+CAMERA_BIN=".build/$CONFIG/StandCamera"
 
 APP="build/Stand.app"
 rm -rf "$APP"
@@ -32,5 +33,7 @@ if [ -z "$IDENTITY" ]; then
     if echo "$IDS" | grep -q "\"$candidate\""; then IDENTITY="$candidate"; break; fi
   done
 fi
-codesign --force --sign "${IDENTITY:--}" "$APP"
+scripts/camera-bundle.sh "$APP" "$CAMERA_BIN" "${IDENTITY:--}"
+codesign --force --options runtime --entitlements "$APP/Contents/Resources/StandCameraHost.entitlements" --sign "${IDENTITY:--}" "$APP"
+codesign --verify --strict "$APP"
 echo "built $APP (signed: ${IDENTITY:-ad-hoc})"

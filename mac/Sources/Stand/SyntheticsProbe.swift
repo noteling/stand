@@ -1,5 +1,6 @@
 import Foundation
 import StandCore
+import StandAvatar
 
 /// Maintained acceptance checks: real session control with deterministic voice/brain
 /// connections, optionally followed by an actual Floor process on a scratch home.
@@ -71,7 +72,12 @@ enum SyntheticsProbe {
         let session = StandSession(root: scratch, label: "synthetics-check", settings: settings,
                                    brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
                                    voiceKey: { "fixture-no-provider-call" })
-        session.onSpeech = { data in played.add(data.count) }
+        let avatar = AvatarAudioTimeline()
+        session.onSpeech = { data in
+            played.add(data.count)
+            avatar.enqueue(data, at: 10)
+        }
+        session.onFlush = { avatar.flush() }
         session.onUpdate = { update in
             if case .askingHuman = update { humanQuestions.add(1) }
         }
@@ -81,13 +87,16 @@ enum SyntheticsProbe {
         try check(voice.instructions.contains("every substantive answer") && voice.instructions.contains("You are Aster"), "employee identity and response contract")
         try check(!voice.instructions.contains("# Your character") && !voice.instructions.contains("Stan is you"), "no inherited Stand personality")
         try check(session.speakerName == "Aster", "transcript attribution")
+        try check(session.speakerIdentity?.appearance.accent == "#22C55E"
+                  && session.speakerIdentity?.role == "Engineer", "public employee face identity")
         voice.emit(.askHuman(id: "rogue-question", question: "A question invented by the voice")); _ = session.log
         try check(humanQuestions.value == 0, "the voice cannot create its own human questions")
 
-        let pcm = Data(count: 4800)
+        let pcm = PCM.data([Int16](repeating: 10_000, count: 2400))
         voice.emit(.said("independent content")); voice.emit(.audio(pcm))
         _ = session.log // drain the real session queue
         try check(played.value == 0 && session.lines.isEmpty, "unrequested voice output must never play or become a spoken line")
+        try check(avatar.mouthLevel(at: 10.01) == 0, "unpermitted speech must never animate the face")
         voice.emit(.lookUp(id: "one", question: "Introduce yourself"))
         voice.emit(.turnComplete) // tool-call generation may finish before its result
         voice.emit(.audio(pcm))
@@ -97,6 +106,7 @@ enum SyntheticsProbe {
         voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete)
         _ = session.log
         try check(played.value == pcm.count, "correlated employee answer permits its voice turn")
+        try check(avatar.mouthLevel(at: 10.01) > 0, "permitted playback supplies the face envelope")
         voice.emit(.audio(pcm)); _ = session.log
         try check(played.value == pcm.count, "a completed turn cannot reuse its permit")
 
@@ -106,6 +116,7 @@ enum SyntheticsProbe {
             try await wait("response before boundary") { voice.responseCount > before }
             voice.emit(boundary); voice.emit(.audio(pcm)); _ = session.log
             try check(played.value == pcm.count, "interruption/reconnection revokes permission")
+            try check(avatar.mouthLevel(at: 10.01) == 0, "interruption/reconnection clears the face envelope")
         }
         let beforeCorrection = voice.responseCount
         voice.emit(.lookUp(id: "corrected", question: "Old question")); _ = session.log
@@ -1743,7 +1754,14 @@ if mode=="bool-version":
     print(json.dumps(dict(v=True,type="ready",name="Aster",persona="Aster")),flush=True)
 else:
     emit(type="waiting")
-    emit(type="ready",name="Aster",persona="You are Aster.",aliases=[])
+    extra={}
+    if mode=="appearance": extra=dict(role="Engineer",appearance=dict(v=1,style="robot",accent="#22C55E"))
+    if mode=="bad-appearance": extra=dict(appearance=dict(v=2,style="photo",path="private-file"))
+    if mode=="scalar-appearance": extra=dict(appearance="invalid")
+    if mode=="null-appearance": extra=dict(appearance=None)
+    if mode=="array-appearance": extra=dict(appearance=["invalid"])
+    if mode=="large-appearance": extra=dict(appearance=dict(v=1,style="robot",accent="x"*5000))
+    emit(type="ready",name="Aster",persona="You are Aster.",aliases=[],**extra)
 for raw in sys.stdin:
     line=json.loads(raw)
     if line["type"]=="end":
@@ -1771,7 +1789,8 @@ for raw in sys.stdin:
         if mode=="old-id": emit(type="answer",id="old",rev=line["rev"],text="old answer")
         emit(type="answer",id=line["id"],rev=line["rev"],text="fresh answer")
 """#.write(to: script, atomically: true, encoding: .utf8)
-        for mode in ["denied", "malformed", "bool-version", "stale", "wrong-rev", "crash", "timeout", "old-id"] {
+        for mode in ["denied", "malformed", "bool-version", "stale", "wrong-rev", "crash", "timeout", "old-id",
+                     "appearance", "bad-appearance", "scalar-appearance", "null-appearance", "array-appearance", "large-appearance"] {
             let brain = SyntheticsBrain(command: [python, script.path, mode], home: directory.path, keyFile: "fixture-key-path",
                                          brief: "fixture", startSeconds: 1, answerSeconds: 0.08)
             let problem = await brain.start()
@@ -1779,7 +1798,13 @@ for raw in sys.stdin:
                 try check(problem != nil, "bad startup must fail closed: " + mode)
             } else {
                 try check(problem == nil, "valid startup: " + mode)
-                if mode == "old-id" {
+                if mode.contains("appearance") {
+                    try check(brain.identity?.name == "Aster", "visual metadata preserves employee identity")
+                    let expected = mode == "appearance" ? "#22C55E" : AvatarAppearance.default.accent
+                    try check(brain.identity?.appearance.accent == expected, "optional visual metadata: " + mode)
+                    let answer = try await brain.answer("current")
+                    try check(answer == "fresh answer", "visual metadata preserves answers")
+                } else if mode == "old-id" {
                     let answer = try await brain.answer("current")
                     try check(answer == "fresh answer", "old response ID must never win")
                     let cancelled = Task { () throws -> String in
@@ -1857,7 +1882,10 @@ for raw in sys.stdin:
         var onSheetWithdrawn: (@Sendable (Bool) -> Void)?
         let summary = "fixture employee"
         var aliases: [String] = []
-        var identity: EmployeeVoiceIdentity? { .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: aliases) }
+        var identity: EmployeeVoiceIdentity? {
+            .init(name: "Aster", persona: "You are Aster, an engineer.", aliases: aliases,
+                  role: "Engineer", appearance: try! .init(accent: "#22C55E"))
+        }
         private var heardTexts: [String] = []
         /// The room's words as the session passed them on, one entry per fragment.
         var heard: [String] { lock.lock(); defer { lock.unlock() }; return heardTexts }

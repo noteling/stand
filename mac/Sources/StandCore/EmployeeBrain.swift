@@ -1,12 +1,16 @@
 import Foundation
+import StandAvatar
 
 /// An employee supplies identity and content; the voice connection supplies delivery.
 public struct EmployeeVoiceIdentity: Sendable {
     public let name: String
     public let persona: String
     public let aliases: [String]
-    public init(name: String, persona: String, aliases: [String]) {
+    public let role: String
+    public let appearance: AvatarAppearance
+    public init(name: String, persona: String, aliases: [String], role: String = "", appearance: AvatarAppearance = .default) {
         self.name = name; self.persona = persona; self.aliases = aliases
+        self.role = role; self.appearance = appearance
     }
 }
 

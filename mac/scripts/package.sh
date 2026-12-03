@@ -76,6 +76,8 @@ swift build -c release 2>&1 | grep -E "error|Compiling|Build complete" | tail -1
 swift build -c release --triple x86_64-apple-macosx14.2 --scratch-path .build-x86 2>&1 | grep -E "error|Build complete" | tail -1
 ARM=".build/release/Stand"; INTEL=".build-x86/x86_64-apple-macosx/release/Stand"
 [ -x "$ARM" ] && [ -x "$INTEL" ] || { echo "build failed"; exit 1; }
+CAMERA_ARM=".build/release/StandCamera"; CAMERA_INTEL=".build-x86/x86_64-apple-macosx/release/StandCamera"
+[ -x "$CAMERA_ARM" ] && [ -x "$CAMERA_INTEL" ] || { echo "camera build failed"; exit 1; }
 
 echo "== assembling $APP"
 rm -rf "$APP"
@@ -107,17 +109,22 @@ open_modes() {
 open_modes
 
 echo "== signing"
+CAMERA_UNIVERSAL="$DIST/StandCamera-universal"
+lipo -create "$CAMERA_ARM" "$CAMERA_INTEL" -output "$CAMERA_UNIVERSAL"
 if [ -n "$DEVID" ]; then
-  codesign --force --options runtime --timestamp --entitlements Resources/Stand.entitlements --sign "$DEVID" "$APP"
+  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$DEVID"
+  codesign --force --options runtime --timestamp --entitlements "$APP/Contents/Resources/StandCameraHost.entitlements" --sign "$DEVID" "$APP"
   SIGNED="$DEVID"
 else
   IDENTITY="-"
   for candidate in "Stand Dev" "Noteling Dev" "Familiar Dev" "Sidekick Dev"; do
     if echo "$IDS" | grep -q "\"$candidate\""; then IDENTITY="$candidate"; break; fi
   done
-  codesign --force --sign "$IDENTITY" "$APP"
+  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$IDENTITY"
+  codesign --force --options runtime --entitlements "$APP/Contents/Resources/StandCameraHost.entitlements" --sign "$IDENTITY" "$APP"
   SIGNED="$IDENTITY (not a Developer ID: the other Mac will refuse it until told to open it anyway)"
 fi
+rm "$CAMERA_UNIVERSAL"
 codesign --verify --strict "$APP"
 
 staple() {   # the ticket can take a minute to reach Apple's servers after "Accepted"
