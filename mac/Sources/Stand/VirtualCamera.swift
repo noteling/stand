@@ -1,5 +1,5 @@
 import AppKit
-import AVFoundation
+@preconcurrency import AVFoundation
 import Combine
 import CoreMediaIO
 import Security
@@ -284,7 +284,9 @@ private final class CameraOutputCheck: NSObject, AVCaptureVideoDataOutputSampleB
         // Stop on a separate session queue, never synchronously inside a frame callback.
         sessionQueue.async {
             if self.session.isRunning { self.session.stopRunning() }
-            continuation.resume(with: result)
         }
+        // A capture driver can stall startRunning/stopRunning. The acceptance timeout
+        // must still return; cleanup remains queued on the dedicated session queue.
+        continuation.resume(with: result)
     }
 }
