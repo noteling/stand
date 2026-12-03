@@ -84,6 +84,66 @@ class CameraBundlePolicy(unittest.TestCase):
                 self.assertIn("STAND_CAMERA_BUILD must be a numeric bundle version", result.stderr)
                 self.assertNotIn("Unexpected Apple command", result.stderr)
 
+    # Offline stand-ins for the two Apple commands: `security cms -D -i PROFILE` prints the
+    # fixture plist as-is, and `codesign` only records that it was asked. No keychain,
+    # account or real profile is touched.
+    def signed_run(self, host_groups, extension_groups):
+        fakes = self.root / "fakes"
+        fakes.mkdir(exist_ok=True)
+        (fakes / "security").write_text('#!/bin/sh\n[ "$1 $2 $3" = "cms -D -i" ] || exit 98\nexec cat "$4"\n')
+        (fakes / "codesign").write_text('#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' % (self.root / "codesign.log"))
+        for name in ("security", "codesign"):
+            (fakes / name).chmod(0o700)
+        team = "ABCDE12345"
+        profiles = {}
+        for kind, identifier, groups in (("host", "app.stand.mac", host_groups),
+                                         ("extension", "app.stand.mac.camera", extension_groups)):
+            entitlements = {"com.apple.application-identifier": team + "." + identifier}
+            if kind == "host":
+                entitlements["com.apple.developer.system-extension.install"] = True
+            if groups is not None:
+                entitlements["com.apple.security.application-groups"] = groups
+            path = self.root / (kind + ".provisionprofile")
+            path.write_bytes(plistlib.dumps({"TeamIdentifier": [team], "Entitlements": entitlements}))
+            profiles[kind] = str(path)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("STAND_CAMERA_")}
+        environment["PATH"] = str(fakes) + os.pathsep + environment["PATH"]
+        environment.update({"STAND_CAMERA_HOST_PROFILE": profiles["host"],
+                            "STAND_CAMERA_EXTENSION_PROFILE": profiles["extension"]})
+        arguments = ["/bin/bash", str(SCRIPT), str(self.app), str(self.binary),
+                     "Developer ID Application: Fixture (" + team + ")", "--distribution"]
+        return subprocess.run(arguments, env=environment, capture_output=True, text=True)
+
+    def test_profiles_without_any_app_group_are_accepted_with_the_team_group(self):
+        # The Apple portal registers only group.-prefixed App Groups, so a profile for the
+        # team-prefixed group lists none at all. Absent and empty lists both mean "none listed".
+        for groups in (None, []):
+            with self.subTest(groups=groups):
+                result = self.signed_run(groups, groups)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                info = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
+                self.assertIs(info["StandCameraActivationReady"], True)
+                self.assertIs(info["StandCameraIncluded"], True)
+                camera = plistlib.loads((self.app / "Contents/Resources/StandCameraExtension.entitlements").read_bytes())
+                self.assertEqual(camera["com.apple.security.application-groups"], ["ABCDE12345.app.stand.camera"])
+                host = plistlib.loads((self.app / "Contents/Resources/StandCameraHost.entitlements").read_bytes())
+                self.assertEqual(host["com.apple.security.application-groups"], ["ABCDE12345.app.stand.camera"])
+
+    def test_profile_listing_other_app_groups_only_is_refused(self):
+        for host_groups, extension_groups in ((["group.app.stand.camera"], None),
+                                              (None, ["group.app.stand.camera"]),
+                                              (["ABCDE12345.other"], ["ABCDE12345.other"])):
+            with self.subTest(host=host_groups, extension=extension_groups):
+                result = self.signed_run(host_groups, extension_groups)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("App Group is not granted", result.stderr)
+
+    def test_profile_listing_the_team_group_is_still_accepted(self):
+        for groups in (["ABCDE12345.app.stand.camera"], ["ABCDE12345.*"]):
+            with self.subTest(groups=groups):
+                result = self.signed_run(groups, groups)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

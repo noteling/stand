@@ -201,6 +201,35 @@ private func renderFixtures(at path: String) throws {
     }
 }
 
+private func cameraGate() throws {
+    let ordinary = CameraGate(info: ["StandCameraIncluded": false, "StandCameraActivationReady": false])
+    let inspection = CameraGate(info: ["StandCameraIncluded": true, "StandCameraActivationReady": false])
+    let signed = CameraGate(info: ["StandCameraIncluded": true, "StandCameraActivationReady": true])
+    for gate in [CameraGate(info: nil), CameraGate(info: [:]), ordinary,
+                 CameraGate(info: ["StandCameraIncluded": "true", "StandCameraActivationReady": "true"])] {
+        try check(!gate.showsCameraControls, "A build without the camera must not show the Camera menu")
+        try check(!gate.mayUseCamera, "A build without the camera must never look for it")
+    }
+    try check(inspection.showsCameraControls, "A build that includes the camera shows its menu")
+    try check(!inspection.mayUseCamera, "An unsigned inspection camera is never searched for")
+    try check(signed.showsCameraControls && signed.mayUseCamera, "A signed camera build may use the camera")
+    // Ready without included cannot be produced by camera-bundle.sh; it must still not search.
+    try check(!CameraGate(info: ["StandCameraIncluded": false, "StandCameraActivationReady": true]).mayUseCamera,
+              "Ready alone must not search for a camera that is not in the app")
+
+    for base in [ordinary, inspection, signed] {
+        var gate = base
+        try check(!gate.faceClockRuns && !gate.publishes, "Nothing redraws with no preview and no camera use")
+        gate.previewOpen = true
+        try check(gate.faceClockRuns, "The open preview runs the face clock")
+        try check(!gate.publishes, "The preview alone sends nothing to the camera")
+        gate.previewOpen = false
+        gate.cameraInUse = true
+        try check(gate.publishes == base.mayUseCamera, "Only a usable camera in use receives states")
+        try check(gate.faceClockRuns == base.mayUseCamera, "Camera use runs the clock only where the camera may be used")
+    }
+}
+
 do {
     let arguments = Array(CommandLine.arguments.dropFirst())
     guard arguments.isEmpty || (arguments.count == 2 && arguments[0] == "--render-dir") else {
@@ -216,7 +245,8 @@ do {
         ("malformed audio and clock", malformedAudio),
         ("concurrent callbacks and flush", concurrentCallbacks),
         ("headless public-state frames", visiblePublicStates),
-        ("mouth and blink frames", mouthAndBlink)
+        ("mouth and blink frames", mouthAndBlink),
+        ("camera gating", cameraGate)
     ]
     for (name, scenario) in scenarios {
         try scenario()
