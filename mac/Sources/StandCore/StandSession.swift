@@ -364,6 +364,9 @@ public final class StandSession {
     private var employeePlaybackGeneration = 0
     private var employeeAudioWasQueued = false
     public private(set) var speakerName = "Stand"
+    /// Public appearance returned by the employee at startup. No private employee context
+    /// is copied into the face or camera state. Read after open() completes.
+    public var speakerIdentity: EmployeeVoiceIdentity? { employeeIdentity }
     private var employeeMode: Bool { brain is EmployeeBrain }
     private var timer: DispatchSourceTimer?
     private var eventsFile: FileHandle?

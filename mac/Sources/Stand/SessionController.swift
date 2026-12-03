@@ -1,5 +1,6 @@
 import AppKit
 import StandCore
+import StandAvatar
 
 /// What the window shows and what its buttons do. It owns one session at a time, wired
 /// to the real microphone, the system audio tap and the speakers.
@@ -34,6 +35,8 @@ final class SessionController: ObservableObject {
     @Published var phase = Phase.idle
     @Published var standSpeaking = false
     @Published var roomSpeaking = false
+    @Published private(set) var faceName = "Stand"
+    let virtualCamera = VirtualCameraController()
     @Published var floorOpen = false
     @Published var lookingUp = false
     /// What the brain is doing just now, when it is doing more than reading the notes.
@@ -142,6 +145,11 @@ final class SessionController: ObservableObject {
     /// How much of the sample now playing has come out of the speakers, in seconds. For the check that presses "Hear it" with nobody there.
     var samplePlayed: Double { samplePlayer.played }
     private var clock: Timer?
+    private var avatarClock: Timer?
+    private let avatarAudio = AvatarAudioTimeline()
+    private var avatarWindow: AvatarWindowController?
+    private var faceIdentity = try! AvatarState(name: "Stand", role: "Meeting attendant")
+    private var faceHasJoined = false
     private var linkedCheck: Timer?
     private var briefSave: DispatchWorkItem?
     private var startedAt = Date()
@@ -156,7 +164,7 @@ final class SessionController: ObservableObject {
         case .connecting: return "Connecting…"
         case .stopping: return "Saving the run…"
         case .running:
-            if standSpeaking { return "Stand is speaking" }
+            if standSpeaking { return "\(faceName) is speaking" }
             if lookingUp { return brainBusy.map { "Checking: \($0)" } ?? "Checking its notes" }
             if roomSpeaking { return "Hearing someone" }
             return floorOpen ? "Waiting for questions" : attending ? "In the meeting, listening" : "Listening"
@@ -187,6 +195,11 @@ final class SessionController: ObservableObject {
         if live, let last = UserDefaults.standard.string(forKey: "StandVoice"), voices.contains(where: { $0.name == last }) { voice = last }
         brief = Project.brief(root: root)
         guard live else { return }
+        resetFaceIdentity()
+        // The 50 ms face clock runs only while the preview is open or a meeting app takes
+        // Stand Camera's frames; only a signed camera build ever looks for the camera.
+        virtualCamera.onGateChange = { [weak self] in self?.updateFaceClock() }
+        virtualCamera.startWatching()
         needsKey = (try? Project.geminiKey(root: root)) == nil
         lookForBrain(root: root)
         addUpSpend()
@@ -216,8 +229,87 @@ final class SessionController: ObservableObject {
 
     // MARK: The meeting
 
+    /// A public face contains only the connected employee's name, role and appearance.
+    /// The private operator panel is never captured for the camera.
+    func showFace() {
+        if avatarWindow == nil {
+            let window = AvatarWindowController(state: faceIdentity)
+            window.onVisibilityChange = { [weak self] open in self?.virtualCamera.setPreviewOpen(open) }
+            avatarWindow = window
+        }
+        refreshFace()
+        avatarWindow?.show()
+    }
+
+    private func resetFaceIdentity() {
+        let employee = root.map { BrainSettings.load(root: $0).connectionMode == "synthetics" } ?? false
+        faceName = employee ? "Employee" : "Stand"
+        faceIdentity = try! AvatarState(name: faceName, role: employee ? "Connect to load identity" : "Meeting attendant")
+        faceHasJoined = false
+        avatarAudio.flush()
+    }
+
+    private func adoptFaceIdentity(from session: StandSession) {
+        if let identity = session.speakerIdentity {
+            faceName = Self.faceLabel(identity.name, limit: 120, fallback: "Employee")
+            faceIdentity = (try? AvatarState(name: faceName, role: Self.faceLabel(identity.role, limit: 300),
+                                            appearance: identity.appearance)) ?? faceIdentity
+        } else {
+            faceName = "Stand"
+            faceIdentity = try! AvatarState(name: "Stand", role: "Meeting attendant")
+        }
+        faceHasJoined = true
+    }
+
+    private static func faceLabel(_ text: String, limit: Int, fallback: String = "") -> String {
+        var label = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        })).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        while label.utf8.count > limit { label.removeLast() }
+        return label.isEmpty ? fallback : label
+    }
+
+    private func refreshFace() {
+        let activity: AvatarActivity
+        switch phase {
+        case .running: activity = standSpeaking ? .speaking : lookingUp ? .thinking : .listening
+        case .connecting: activity = .thinking
+        case .stopping: activity = .offline
+        case .idle: activity = faceHasJoined ? .offline : .idle
+        }
+        let mouth = activity == .speaking ? avatarAudio.mouthLevel(at: ProcessInfo.processInfo.systemUptime) : 0
+        guard let frame = try? faceIdentity.updating(activity: activity, mouth: mouth) else { return }
+        avatarWindow?.update(frame)
+        virtualCamera.publish(frame)
+    }
+
+    private func updateFaceClock() {
+        guard virtualCamera.gate.faceClockRuns else {
+            avatarClock?.invalidate()
+            avatarClock = nil
+            return
+        }
+        guard avatarClock == nil else { return }
+        let faceClock = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshFace() }
+        }
+        avatarClock = faceClock
+        RunLoop.main.add(faceClock, forMode: .common)
+    }
+
+    func stopFace() {
+        virtualCamera.onGateChange = nil
+        virtualCamera.stopWatching()
+        avatarClock?.invalidate()
+        avatarClock = nil
+        avatarAudio.flush()
+        virtualCamera.stopPublishing()
+        avatarWindow?.close()
+    }
+
     func start() {
         guard phase == .idle else { return }
+        resetFaceIdentity()
         phase = .connecting
         message = nil
         standText = ""
@@ -248,12 +340,22 @@ final class SessionController: ObservableObject {
                     screenSays = "Share \(screen.toShare) in the call. Stand changes its pages."
                 }
                 let audio = AudioIO()
-                session.onSpeech = { [weak audio] pcm in audio?.play(pcm) }
-                session.onFlush = { [weak audio] in audio?.flush() }
+                let timeline = avatarAudio
+                session.onSpeech = { [weak audio, timeline] pcm in
+                    // This callback contains only speech permitted for playback, including
+                    // employee authorization. Queue its envelope at playback speed.
+                    timeline.enqueue(pcm, at: ProcessInfo.processInfo.systemUptime)
+                    audio?.play(pcm)
+                }
+                session.onFlush = { [weak audio, timeline] in
+                    timeline.flush()
+                    audio?.flush()
+                }
                 session.onUpdate = { [weak self] update in
                     Task { @MainActor in self?.apply(update) }
                 }
                 try await session.open()
+                adoptFaceIdentity(from: session)
                 audio.onHeard = { [weak session] pcm in session?.hear(pcm) }
                 do {
                     try audio.start()
@@ -275,6 +377,7 @@ final class SessionController: ObservableObject {
                 session.begin()
                 refreshSources(check: false) // the session has just checked the linked repositories itself
             } catch {
+                avatarAudio.flush()
                 message = "\(error)"
                 // A key the service will not take is asked for again, the way a missing one is.
                 if message == GeminiLive.keyRefused { needsKey = true }
@@ -333,6 +436,8 @@ final class SessionController: ObservableObject {
     func stop() {
         guard phase == .running else { return }
         phase = .stopping
+        avatarAudio.flush()
+        refreshFace()
         session?.close(reason: "stopped from the app")
     }
 
@@ -710,6 +815,7 @@ final class SessionController: ObservableObject {
             roomText = String((roomText + text).suffix(140))
         case .interrupted:
             standText = ""
+            avatarAudio.flush()
         case .carryOn:
             break
         case .lookingUp:
@@ -745,6 +851,7 @@ final class SessionController: ObservableObject {
         case .error(let text):
             message = text
         case .closed(let reason, let folder):
+            avatarAudio.flush()
             clock?.invalidate()
             clock = nil
             audio?.stop()

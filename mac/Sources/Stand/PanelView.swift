@@ -31,6 +31,8 @@ struct PanelView: View {
                 duringTheMeeting
             }
 
+            FaceControls(controller: controller, camera: controller.virtualCamera)
+
             HStack {
                 switch controller.phase {
                 case .idle:
@@ -395,5 +397,31 @@ struct PanelView: View {
             .foregroundStyle(who == "Stand" ? .primary : .secondary)
             .lineLimit(3)
             .truncationMode(.head)
+    }
+}
+
+/// The preview is public; the brief and private notes remain in the operator panel.
+private struct FaceControls: View {
+    @ObservedObject var controller: SessionController
+    @ObservedObject var camera: VirtualCameraController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Button("Show face") { controller.showFace() }
+                // Only a build that includes the camera offers it.
+                if camera.gate.showsCameraControls {
+                    Menu("Camera") {
+                        Button("Enable Stand Camera") { camera.activate() }
+                        Button("Remove Stand Camera") { camera.deactivate() }
+                    }
+                }
+                Spacer()
+            }
+            if camera.gate.showsCameraControls {
+                Text(camera.status).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

@@ -117,6 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return .terminateLater
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.stopFace()
+    }
+
     /// Drives the real window the way a person would, with nobody at the keyboard, and
     /// returns what went wrong. `Stand --probe panel` runs it. No session is started: the
     /// window is put in its during-a-meeting state by hand.
