@@ -112,7 +112,7 @@ echo "== signing"
 CAMERA_UNIVERSAL="$DIST/StandCamera-universal"
 lipo -create "$CAMERA_ARM" "$CAMERA_INTEL" -output "$CAMERA_UNIVERSAL"
 if [ -n "$DEVID" ]; then
-  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$DEVID"
+  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$DEVID" --distribution
   codesign --force --options runtime --timestamp --entitlements "$APP/Contents/Resources/StandCameraHost.entitlements" --sign "$DEVID" "$APP"
   SIGNED="$DEVID"
 else
@@ -120,7 +120,7 @@ else
   for candidate in "Stand Dev" "Noteling Dev" "Familiar Dev" "Sidekick Dev"; do
     if echo "$IDS" | grep -q "\"$candidate\""; then IDENTITY="$candidate"; break; fi
   done
-  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$IDENTITY"
+  scripts/camera-bundle.sh "$APP" "$CAMERA_UNIVERSAL" "$IDENTITY" --distribution
   codesign --force --options runtime --entitlements "$APP/Contents/Resources/StandCameraHost.entitlements" --sign "$IDENTITY" "$APP"
   SIGNED="$IDENTITY (not a Developer ID: the other Mac will refuse it until told to open it anyway)"
 fi

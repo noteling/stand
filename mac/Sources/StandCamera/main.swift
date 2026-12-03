@@ -3,6 +3,8 @@ import CoreMediaIO
 import CoreMedia
 import CoreVideo
 import CoreGraphics
+import CoreImage
+import ImageIO
 import StandAvatar
 
 private let cameraID = UUID(uuidString: "56455350-4552-4653-5441-4E4443414D31")!
@@ -227,7 +229,7 @@ private final class CameraProvider: NSObject, CMIOExtensionProviderSource {
     func setProviderProperties(_ providerProperties: CMIOExtensionProviderProperties) throws {}
 }
 
-private func checkCamera() throws {
+private func checkCamera(snapshot: String? = nil) throws {
     let feed = AvatarFeed()
     let speaking = try AvatarState(name: "Aster", role: "Engineer", activity: .speaking, mouth: 0.8)
     let text = String(decoding: try speaking.encoded(), as: UTF8.self)
@@ -251,11 +253,28 @@ private func checkCamera() throws {
           CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), time) == 0,
           CMTimeCompare(CMSampleBufferGetDuration(sample), frameDuration) == 0
     else { throw failure("Camera frame format or timing failed") }
+    if let snapshot {
+        // Read the actual video buffer, rather than drawing a second preview. This catches
+        // row-orientation errors that a preview rendered directly into an NSView cannot show.
+        let image = CIImage(cvPixelBuffer: buffer)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        guard let picture = context.createCGImage(image, from: image.extent),
+              let destination = CGImageDestinationCreateWithURL(URL(fileURLWithPath: snapshot) as CFURL,
+                                                                "public.png" as CFString, 1, nil)
+        else { throw failure("Could not create camera snapshot") }
+        CGImageDestinationAddImage(destination, picture, nil)
+        guard CGImageDestinationFinalize(destination) else { throw failure("Could not write camera snapshot") }
+        print("Camera sample snapshot: \(snapshot)")
+    }
     print("PASS Stand Camera frame production, bounded state and stale-producer expiry (no extension installed)")
 }
 
 if CommandLine.arguments.contains("--check") {
-    do { try checkCamera() } catch {
+    do {
+        let position = CommandLine.arguments.firstIndex(of: "--snapshot")
+        if let position, position + 1 >= CommandLine.arguments.count { throw failure("--snapshot needs a PNG file path") }
+        try checkCamera(snapshot: position.map { CommandLine.arguments[$0 + 1] })
+    } catch {
         fputs("Stand Camera check failed: \(error.localizedDescription)\n", stderr)
         exit(1)
     }

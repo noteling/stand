@@ -44,9 +44,12 @@ for playback, queued at playback speed, and clears on hush, interruption and ses
 
 ## Build and verification
 
-The app and extension build with SwiftPM. The existing app assembly scripts embed the extension;
-camera signing and activation requirements are checked separately from an ordinary development
-build. An ad-hoc development app can preview the face but cannot claim a usable installed camera.
+The app and extension build with SwiftPM. Local `build.sh` builds include an ad-hoc inspection
+extension when camera signing is unavailable; the face preview works but camera activation is
+refused. Distribution `package.sh` builds omit that unprovisioned extension, preserving ordinary
+Stand signing and notarization. To require an activatable camera, set `STAND_CAMERA_REQUIRED=1`;
+packaging then fails unless both camera profiles and a suitable signing identity are configured.
+With both profiles configured, packaging signs the extension and host with the same Apple Team ID.
 See `mac/scripts/camera-bundle.sh` for the signing inputs and entitlement checks.
 Set `STAND_CAMERA_BUILD` to an increasing numeric bundle version when distributing camera updates
 (the initial default is `1`); it is separate from the app's historical date stamp.
@@ -57,6 +60,7 @@ mac/.build/debug/AvatarChecks
 mac/.build/debug/StandCamera --check
 mac/.build/debug/Stand --probe synthetics --fixture-python /absolute/path/to/python3
 python3 mac/scripts/check-synthetics.py --synthetics-source /path/to/synthetics
+python3 mac/scripts/test-camera-bundle.py
 ```
 
 The checks cover validation, audio timing, rendered pixels, protocol compatibility and the actual
