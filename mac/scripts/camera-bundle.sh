@@ -7,8 +7,11 @@
 #
 # Usage: camera-bundle.sh APP CAMERA_BINARY SIGNING_IDENTITY [--distribution]
 # For an activatable camera, set both STAND_CAMERA_HOST_PROFILE and
-# STAND_CAMERA_EXTENSION_PROFILE to Apple-issued .provisionprofile files granting
-# app.stand.mac / app.stand.mac.camera and TEAM.app.stand.camera App Group.
+# STAND_CAMERA_EXTENSION_PROFILE to Apple-issued .provisionprofile files for
+# app.stand.mac / app.stand.mac.camera. Both are signed with the TEAM.app.stand.camera
+# App Group. The Apple portal registers only group.-prefixed App Groups, so a profile
+# that lists no application-groups at all is accepted for this team-prefixed group;
+# a profile that lists groups must list this one (or a pattern matching it).
 # The host profile also needs the System Extension capability. Release notarization
 # remains the enclosing package.sh's responsibility. No installation occurs here.
 set -euo pipefail
@@ -86,7 +89,8 @@ def validate_profile(path, identifier, host=False):
             raise ValueError("Team ID does not match")
         if not fnmatch.fnmatchcase(team + "." + identifier, application):
             raise ValueError("bundle identifier does not match")
-        if not any(fnmatch.fnmatchcase(group, allowed) for allowed in permitted_groups):
+        # No listed groups: the team-prefixed group needs no portal registration.
+        if permitted_groups and not any(fnmatch.fnmatchcase(group, allowed) for allowed in permitted_groups):
             raise ValueError("App Group is not granted")
         if host and entitlements.get("com.apple.developer.system-extension.install") is not True:
             raise ValueError("System Extension capability is not granted")

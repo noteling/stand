@@ -7,6 +7,8 @@ final class AvatarWindowController: NSObject, NSWindowDelegate {
     private let window: NSWindow
     private let portrait: AvatarPortraitView
     private var timer: Timer?
+    /// Called when the window opens or closes, so the face clock runs only while it is open.
+    var onVisibilityChange: ((Bool) -> Void)?
 
     init(state: AvatarState) {
         portrait = AvatarPortraitView(state: state)
@@ -26,6 +28,7 @@ final class AvatarWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         window.makeKeyAndOrderFront(nil)
+        onVisibilityChange?(true)
         if timer == nil {
             let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.portrait.needsDisplay = true }
@@ -46,7 +49,10 @@ final class AvatarWindowController: NSObject, NSWindowDelegate {
         window.close()
     }
 
-    func windowWillClose(_ notification: Notification) { stopTimer() }
+    func windowWillClose(_ notification: Notification) {
+        stopTimer()
+        onVisibilityChange?(false)
+    }
 
     private func stopTimer() {
         timer?.invalidate()

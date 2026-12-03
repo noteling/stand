@@ -10,16 +10,16 @@ public struct CameraGate: Equatable, Sendable {
     public var cameraInUse = false
 
     public init(info: [String: Any]?) {
-        included = true
-        ready = true
+        included = info?["StandCameraIncluded"] as? Bool == true
+        ready = info?["StandCameraActivationReady"] as? Bool == true
     }
 
     /// The Camera menu and its status caption. "Show face" is shown to everyone.
-    public var showsCameraControls: Bool { true }
+    public var showsCameraControls: Bool { included }
     /// Look for the camera device at all (CoreMediaIO searches).
-    public var mayUseCamera: Bool { true }
+    public var mayUseCamera: Bool { included && ready }
     /// Send face states to the camera.
-    public var publishes: Bool { true }
+    public var publishes: Bool { mayUseCamera && cameraInUse }
     /// The 50 ms face clock.
-    public var faceClockRuns: Bool { true }
+    public var faceClockRuns: Bool { previewOpen || publishes }
 }

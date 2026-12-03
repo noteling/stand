@@ -409,14 +409,19 @@ private struct FaceControls: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Button("Show face") { controller.showFace() }
-                Menu("Camera") {
-                    Button("Enable Stand Camera") { camera.activate() }
-                    Button("Remove Stand Camera") { camera.deactivate() }
+                // Only a build that includes the camera offers it.
+                if camera.gate.showsCameraControls {
+                    Menu("Camera") {
+                        Button("Enable Stand Camera") { camera.activate() }
+                        Button("Remove Stand Camera") { camera.deactivate() }
+                    }
                 }
                 Spacer()
             }
-            Text(camera.status).font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if camera.gate.showsCameraControls {
+                Text(camera.status).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

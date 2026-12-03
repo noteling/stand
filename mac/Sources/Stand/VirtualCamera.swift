@@ -20,6 +20,58 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
     private var generation = 0
     private var request: OSSystemExtensionRequest?
     private var activating = false
+    /// What this build may do with the camera, and whether anything needs the face redrawn.
+    /// A build without a signed camera never searches CoreMediaIO.
+    @Published private(set) var gate = CameraGate(info: Bundle.main.infoDictionary)
+    /// Called when the face clock should start or stop.
+    var onGateChange: (() -> Void)?
+    private var watcher: Timer?
+    private var checkingUse = false
+
+    func setPreviewOpen(_ open: Bool) {
+        guard gate.previewOpen != open else { return }
+        gate.previewOpen = open
+        onGateChange?()
+    }
+
+    private func setCameraInUse(_ inUse: Bool) {
+        guard gate.cameraInUse != inUse else { return }
+        gate.cameraInUse = inUse
+        onGateChange?()
+    }
+
+    /// Every 2 s, and only in a signed camera build: is a meeting app taking Stand Camera's frames?
+    /// The face is sent to the camera only while one is.
+    func startWatching() {
+        guard gate.mayUseCamera, watcher == nil else { return }
+        let watcher = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkUse() }
+        }
+        self.watcher = watcher
+        RunLoop.main.add(watcher, forMode: .common)
+        checkUse()
+    }
+
+    func stopWatching() {
+        watcher?.invalidate()
+        watcher = nil
+    }
+
+    private func checkUse() {
+        guard gate.mayUseCamera, !checkingUse else { return }
+        checkingUse = true
+        let cachedDevice = device
+        publisher.async { [weak self] in
+            let camera = cachedDevice ?? Self.findDevice()
+            let inUse = camera.map(Self.runningSomewhere) ?? false
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.checkingUse = false
+                if self.device == nil || camera == nil { self.device = camera }
+                self.setCameraInUse(inUse)
+            }
+        }
+    }
 
     func activate() {
         guard Bundle.main.object(forInfoDictionaryKey: "StandCameraActivationReady") as? Bool == true,
@@ -53,6 +105,7 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
 
     func publish(_ state: AvatarState) {
         last = state
+        guard gate.publishes else { return }
         // At most one operation is in flight. Next tick picks up the newest state rather than
         // queueing old mouth poses; a stalled system service cannot block the main/UI thread.
         guard !inFlight else { return }
@@ -84,7 +137,8 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
         generation += 1
         let offline = try! AvatarState(name: last.name, role: last.role, appearance: last.appearance,
                                       activity: .offline, mouth: 0)
-        if let data = try? offline.encoded(), let text = String(data: data, encoding: .utf8) {
+        // Only a signed camera build looks for the device, here as everywhere.
+        if gate.mayUseCamera, let data = try? offline.encoded(), let text = String(data: data, encoding: .utf8) {
             let cachedDevice = device
             publisher.async {
                 // Follows any in-flight speaking update. The extension also expires state on crash.
@@ -123,6 +177,17 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
             if CMIOObjectHasProperty(device, &custom) { return device }
         }
         return nil
+    }
+
+    /// Whether any app is streaming from the device. If the property can't be read, a found
+    /// Stand Camera counts as in use, so the camera never shows a stale face for want of it.
+    nonisolated private static func runningSomewhere(_ device: CMIODeviceID) -> Bool {
+        var property = address(UInt32(kCMIODevicePropertyDeviceIsRunningSomewhere))
+        var running: UInt32 = 0
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(device, &property, 0, nil, UInt32(MemoryLayout<UInt32>.size), &used, &running) == noErr,
+              used == UInt32(MemoryLayout<UInt32>.size) else { return true }
+        return running != 0
     }
 
     nonisolated private static func write(_ text: String, to device: CMIODeviceID) -> OSStatus {

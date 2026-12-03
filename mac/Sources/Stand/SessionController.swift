@@ -196,11 +196,10 @@ final class SessionController: ObservableObject {
         brief = Project.brief(root: root)
         guard live else { return }
         resetFaceIdentity()
-        let faceClock = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshFace() }
-        }
-        avatarClock = faceClock
-        RunLoop.main.add(faceClock, forMode: .common)
+        // The 50 ms face clock runs only while the preview is open or a meeting app takes
+        // Stand Camera's frames; only a signed camera build ever looks for the camera.
+        virtualCamera.onGateChange = { [weak self] in self?.updateFaceClock() }
+        virtualCamera.startWatching()
         needsKey = (try? Project.geminiKey(root: root)) == nil
         lookForBrain(root: root)
         addUpSpend()
@@ -233,7 +232,11 @@ final class SessionController: ObservableObject {
     /// A public face contains only the connected employee's name, role and appearance.
     /// The private operator panel is never captured for the camera.
     func showFace() {
-        if avatarWindow == nil { avatarWindow = AvatarWindowController(state: faceIdentity) }
+        if avatarWindow == nil {
+            let window = AvatarWindowController(state: faceIdentity)
+            window.onVisibilityChange = { [weak self] open in self?.virtualCamera.setPreviewOpen(open) }
+            avatarWindow = window
+        }
         refreshFace()
         avatarWindow?.show()
     }
@@ -280,7 +283,23 @@ final class SessionController: ObservableObject {
         virtualCamera.publish(frame)
     }
 
+    private func updateFaceClock() {
+        guard virtualCamera.gate.faceClockRuns else {
+            avatarClock?.invalidate()
+            avatarClock = nil
+            return
+        }
+        guard avatarClock == nil else { return }
+        let faceClock = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshFace() }
+        }
+        avatarClock = faceClock
+        RunLoop.main.add(faceClock, forMode: .common)
+    }
+
     func stopFace() {
+        virtualCamera.onGateChange = nil
+        virtualCamera.stopWatching()
         avatarClock?.invalidate()
         avatarClock = nil
         avatarAudio.flush()
