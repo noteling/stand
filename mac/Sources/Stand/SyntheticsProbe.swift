@@ -1756,6 +1756,7 @@ else:
     emit(type="waiting")
     extra={}
     if mode=="appearance": extra=dict(role="Engineer",appearance=dict(v=1,style="robot",accent="#22C55E"))
+    if mode=="human-appearance": extra=dict(role="Engineer",appearance=dict(v=2,style="human",preset="portrait-02",accent="#22C55E"))
     if mode=="bad-appearance": extra=dict(appearance=dict(v=2,style="photo",path="private-file"))
     if mode=="scalar-appearance": extra=dict(appearance="invalid")
     if mode=="null-appearance": extra=dict(appearance=None)
@@ -1790,7 +1791,7 @@ for raw in sys.stdin:
         emit(type="answer",id=line["id"],rev=line["rev"],text="fresh answer")
 """#.write(to: script, atomically: true, encoding: .utf8)
         for mode in ["denied", "malformed", "bool-version", "stale", "wrong-rev", "crash", "timeout", "old-id",
-                     "appearance", "bad-appearance", "scalar-appearance", "null-appearance", "array-appearance", "large-appearance"] {
+                     "appearance", "human-appearance", "bad-appearance", "scalar-appearance", "null-appearance", "array-appearance", "large-appearance"] {
             let brain = SyntheticsBrain(command: [python, script.path, mode], home: directory.path, keyFile: "fixture-key-path",
                                          brief: "fixture", startSeconds: 1, answerSeconds: 0.08)
             let problem = await brain.start()
@@ -1800,8 +1801,14 @@ for raw in sys.stdin:
                 try check(problem == nil, "valid startup: " + mode)
                 if mode.contains("appearance") {
                     try check(brain.identity?.name == "Aster", "visual metadata preserves employee identity")
-                    let expected = mode == "appearance" ? "#22C55E" : AvatarAppearance.default.accent
+                    let expected = mode == "appearance" || mode == "human-appearance" ? "#22C55E" : AvatarAppearance.robot.accent
                     try check(brain.identity?.appearance.accent == expected, "optional visual metadata: " + mode)
+                    if mode == "human-appearance" {
+                        try check(brain.identity?.appearance.style == "human" && brain.identity?.appearance.preset == "portrait-02",
+                                  "the employee's human portrait reaches Stand without changing its identity")
+                    } else {
+                        try check(brain.identity?.appearance.style == "robot", "legacy/invalid appearance retains robot fallback")
+                    }
                     let answer = try await brain.answer("current")
                     try check(answer == "fresh answer", "visual metadata preserves answers")
                 } else if mode == "old-id" {

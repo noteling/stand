@@ -409,6 +409,16 @@ private struct FaceControls: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Button("Show face") { controller.showFace() }
+                Menu("Face") {
+                    Picker("Face", selection: Binding(get: { controller.faceChoice }, set: { controller.chooseFace($0) })) {
+                        Text("Human · short hair").tag("portrait-01")
+                        Text("Human · shoulder-length hair").tag("portrait-02")
+                        Text("Human · swept hair").tag("portrait-03")
+                        Text("Robot").tag("robot")
+                    }
+                }
+                .disabled(controller.employeeFaceManaged || controller.phase != .idle)
+                .help(controller.employeeFaceManaged ? "This employee's appearance is set in Synthetics." : "Choose a face before the meeting.")
                 // Only a build that includes the camera offers it.
                 if camera.gate.showsCameraControls {
                     Menu("Camera") {

@@ -11,10 +11,18 @@ private let cameraID = UUID(uuidString: "56455350-4552-4653-5441-4E4443414D31")!
 private let streamID = UUID(uuidString: "56455350-4552-4653-5441-4E4443414D32")!
 // Custom CoreMediaIO property: selector 'stnd', global scope, main element.
 private let avatarProperty = CMIOExtensionProperty(rawValue: "4cc_stnd_glob_0000")
+private let capabilityProperty = CMIOExtensionProperty(rawValue: "4cc_stav_glob_0000")
 private let frameDuration = CMTime(value: 1, timescale: 30)
 
 private func failure(_ message: String) -> NSError {
     NSError(domain: "app.stand.camera", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+private func capabilityState() throws -> CMIOExtensionPropertyState<AnyObject> {
+    let value = String(decoding: try AvatarCameraCapabilities.current.encoded(), as: UTF8.self) as NSString
+    let attributes = CMIOExtensionPropertyAttributes<AnyObject>(minValue: nil, maxValue: nil,
+                                                              validValues: nil, readOnly: true)
+    return CMIOExtensionPropertyState<AnyObject>(value: value, attributes: attributes)
 }
 
 /// Receipt time, rather than caller-provided clocks, determines whether the producer is alive.
@@ -183,7 +191,7 @@ private final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
         try device.addStream(source.stream)
     }
 
-    var availableProperties: Set<CMIOExtensionProperty> { [.deviceModel, .deviceTransportType, avatarProperty] }
+    var availableProperties: Set<CMIOExtensionProperty> { [.deviceModel, .deviceTransportType, avatarProperty, capabilityProperty] }
 
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionDeviceProperties {
         let result = CMIOExtensionDeviceProperties(dictionary: [:])
@@ -192,10 +200,14 @@ private final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
         if properties.contains(avatarProperty) {
             result.setPropertyState(CMIOExtensionPropertyState(value: feed.json as NSString), forProperty: avatarProperty)
         }
+        if properties.contains(capabilityProperty) { result.setPropertyState(try capabilityState(), forProperty: capabilityProperty) }
         return result
     }
 
     func setDeviceProperties(_ properties: CMIOExtensionDeviceProperties) throws {
+        guard properties.propertiesDictionary[capabilityProperty] == nil else {
+            throw failure("Camera capabilities are read-only")
+        }
         guard let value = properties.propertiesDictionary[avatarProperty] else { return }
         guard let text = value.value as? String else { throw failure("Avatar state must be bounded JSON text") }
         try feed.receive(text)
@@ -230,6 +242,11 @@ private final class CameraProvider: NSObject, CMIOExtensionProviderSource {
 }
 
 private func checkCamera(snapshot: String? = nil) throws {
+    let advertised = try capabilityState()
+    guard advertised.attributes?.isReadOnly == true,
+          let capabilityText = advertised.value as? String,
+          try AvatarCameraCapabilities.decode(Data(capabilityText.utf8)) == .current
+    else { throw failure("Camera capability advertisement is not read-only or is invalid") }
     let feed = AvatarFeed()
     let speaking = try AvatarState(name: "Aster", role: "Engineer", activity: .speaking, mouth: 0.8)
     let text = String(decoding: try speaking.encoded(), as: UTF8.self)

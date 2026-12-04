@@ -1,8 +1,10 @@
 # A face and a virtual camera
 
-Stand draws a small animated robot face with a public name, role and accent colour. The same renderer
-is used by the face preview and the native macOS camera extension. It runs locally and makes no
-additional model calls.
+Stand draws an illustrated human face with a public name, role and accent colour. The three fixed
+portraits have blinking, subtle movement and speech-driven mouths. Choose a portrait or the original
+robot in the **Face** menu before a standalone meeting; Stand remembers that choice locally. The same
+renderer is used by the face preview and the native macOS camera extension. It runs locally and makes
+no additional model calls or requests to an animation service.
 
 Choose **Show face** in the panel to open the public window. It can be shared in a meeting even when
 Stand is attending a discussion without presentation pages. The private operator panel, brief,
@@ -11,7 +13,7 @@ transcripts and notes are never used as a camera image.
 ## Use Stand Camera
 
 The **Camera** menu and its status line appear only in a Stand build that includes the camera.
-Ordinary builds show **Show face** alone.
+Ordinary builds still offer the face preview and portrait choices.
 
 In an appropriately signed app installed in Applications, choose **Camera → Enable Stand Camera**.
 Complete the camera-extension approval macOS requests, then select **Stand Camera** as the camera in
@@ -40,10 +42,25 @@ supplies its name, role and optional `appearance`:
 {"v": 1, "style": "robot", "accent": "#8B5CF6"}
 ```
 
-The employee home owns that configuration; use Synthetics' `appearance` CLI to inspect or change it.
-Existing Floor versions without appearance metadata still connect with the default face. Unsupported
-or malformed visual metadata falls back to that face without changing the employee's voice persona.
-The connection can show a placeholder until the employee supplies its identity.
+Illustrated portraits use a versioned appearance record:
+
+```json
+{"v": 2, "style": "human", "preset": "portrait-02", "accent": "#8B5CF6"}
+```
+
+The only portrait presets are `portrait-01`, `portrait-02` and `portrait-03`. The employee home owns
+that configuration; use Synthetics' `appearance` CLI to inspect or change it, then reconnect. Stand's
+portrait menu is disabled for a connected employee. New Synthetics defaults choose a stable human
+portrait from the permanent employee ID. Existing saved robot appearances stay as they are.
+Existing Floor versions without appearance metadata still connect with the original robot.
+Unsupported or malformed visual metadata also falls back to the robot without changing the
+employee's voice persona. The connection can show a placeholder until the employee supplies its identity.
+
+The outer camera-state format remains version 1. Stand reads the running camera extension's `stav`
+capability property before sending a human appearance. New extensions advertise appearance versions
+1 and 2; older or unreadable extensions receive a version 1 robot with the same name, role, accent,
+activity and mouth level. The camera status explains when an extension update is needed for a human
+portrait. Updating the host alone does not update the already running camera extension.
 
 Only this bounded public visual state crosses to the camera process: name, role, appearance, activity
 and mouth level. It receives no employee-home paths, arbitrary image URLs, source documents,
@@ -64,7 +81,8 @@ registers only `group.`-prefixed App Groups, so profiles made there for this gro
 Groups at all; packaging accepts such profiles. A profile that lists App Groups but not this one
 is refused.
 Set `STAND_CAMERA_BUILD` to an increasing numeric bundle version when distributing camera updates
-(the initial default is `1`); it is separate from the app's historical date stamp.
+(this version defaults to `2`); it is separate from the app's historical date stamp. The bundle
+version does not substitute for querying the capabilities of the running extension.
 
 ```sh
 swift build --package-path mac

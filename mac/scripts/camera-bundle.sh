@@ -110,7 +110,7 @@ if embed:
     info["CMIOExtension"]["CMIOExtensionMachServiceName"] = group
     info["CFBundleShortVersionString"] = host_info["CFBundleShortVersionString"]
     # Increment STAND_CAMERA_BUILD when distributing an updated camera extension.
-    camera_build = os.environ.get("STAND_CAMERA_BUILD", "1")
+    camera_build = os.environ.get("STAND_CAMERA_BUILD", "2")
     if not re.fullmatch(r"[1-9][0-9]{0,3}(?:\.[0-9]{1,2}){0,2}", camera_build):
         raise SystemExit("STAND_CAMERA_BUILD must be a numeric bundle version such as 1 or 1.2.3")
     info["CFBundleVersion"] = camera_build

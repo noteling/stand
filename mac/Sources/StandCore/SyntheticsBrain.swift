@@ -227,7 +227,7 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                 if let raw = line["appearance"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: raw),
                    let value = try? AvatarAppearance.decode(data) {
                     appearance = value
-                } else { appearance = .default }
+                } else { appearance = .robot }
                 persona = EmployeeVoiceIdentity(name: name, persona: text, aliases: line["aliases"] as? [String] ?? [],
                                                 role: line["role"] as? String ?? "", appearance: appearance)
                 let waiters = starting; starting = []; waiters.forEach { $0.resume(returning: nil) }

@@ -12,12 +12,16 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
     static let extensionID = "app.stand.mac.camera"
     nonisolated private static let deviceUID = "56455350-4552-4653-5441-4E4443414D31"
     @Published private(set) var status = "Camera not installed. The face preview is available."
-    private var device: CMIODeviceID?
+    private struct CameraConnection: Sendable {
+        let id: CMIODeviceID
+        let capabilities: AvatarCameraCapabilities
+        let checkedAt: TimeInterval
+    }
+    private var device: CameraConnection?
     private var last = try! AvatarState(name: "Stand", activity: .offline)
     private var lastDiscovery: TimeInterval = 0
     private let publisher = DispatchQueue(label: "app.stand.camera.publisher")
-    private var inFlight = false
-    private var generation = 0
+    private var operations = AvatarCameraOperations()
     private var request: OSSystemExtensionRequest?
     private var activating = false
     /// What this build may do with the camera, and whether anything needs the face redrawn.
@@ -26,7 +30,6 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
     /// Called when the face clock should start or stop.
     var onGateChange: (() -> Void)?
     private var watcher: Timer?
-    private var checkingUse = false
 
     func setPreviewOpen(_ open: Bool) {
         guard gate.previewOpen != open else { return }
@@ -58,16 +61,23 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
     }
 
     private func checkUse() {
-        guard gate.mayUseCamera, !checkingUse else { return }
-        checkingUse = true
+        guard gate.mayUseCamera, let ticket = operations.begin(.checkUse) else { return }
         let cachedDevice = device
+        let wasInUse = gate.cameraInUse
         publisher.async { [weak self] in
-            let camera = cachedDevice ?? Self.findDevice()
-            let inUse = camera.map(Self.runningSomewhere) ?? false
+            var camera = cachedDevice ?? Self.findDevice()
+            var inUse = camera.map { Self.runningSomewhere($0.id) } ?? false
+            if let cachedDevice,
+               AvatarCameraOperations.needsCapabilityRefresh(checkedAt: cachedDevice.checkedAt,
+                                                             now: ProcessInfo.processInfo.systemUptime,
+                                                             wasInUse: wasInUse, isInUse: inUse) {
+                camera = Self.findDevice()
+                inUse = camera.map { Self.runningSomewhere($0.id) } ?? false
+            }
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.checkingUse = false
-                if self.device == nil || camera == nil { self.device = camera }
+                guard let self, self.operations.finish(ticket) else { return }
+                if let camera { self.rememberConnection(camera) }
+                else { self.invalidateConnection() }
                 self.setCameraInUse(inUse)
             }
         }
@@ -108,41 +118,40 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
         guard gate.publishes else { return }
         // At most one operation is in flight. Next tick picks up the newest state rather than
         // queueing old mouth poses; a stalled system service cannot block the main/UI thread.
-        guard !inFlight else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if device == nil, now - lastDiscovery < 2 { return }
         if device == nil { lastDiscovery = now }
-        guard let data = try? state.encoded(), let text = String(data: data, encoding: .utf8) else { return }
-        inFlight = true
+        guard let ticket = operations.begin(.publish) else { return }
         let cachedDevice = device
-        let generation = self.generation
         publisher.async { [weak self] in
             let camera = cachedDevice ?? Self.findDevice()
-            let result = camera.map { Self.write(text, to: $0) }
+            let result = camera.map { Self.write(state, to: $0) }
+            let robotFallback = camera?.capabilities.requiresFallback(for: state) ?? false
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.inFlight = false
-                guard generation == self.generation else { return }
-                self.device = result == noErr ? camera : nil
+                guard let self, self.operations.finish(ticket) else { return }
+                if result == noErr, let camera { self.rememberConnection(camera) }
+                else { self.invalidateConnection() }
                 if let result, result != noErr {
                     self.status = "Camera is unavailable (\(result)). The face preview still works."
                 } else if camera != nil {
-                    self.status = "Camera ready. Select Stand Camera in your meeting app."
+                    self.status = robotFallback
+                        ? "Camera uses the robot fallback. Update Stand Camera to show the illustrated human face."
+                        : "Camera ready. Select Stand Camera in your meeting app."
                 }
             }
         }
     }
 
     func stopPublishing() {
-        generation += 1
+        operations.invalidate()
         let offline = try! AvatarState(name: last.name, role: last.role, appearance: last.appearance,
                                       activity: .offline, mouth: 0)
         // Only a signed camera build looks for the device, here as everywhere.
-        if gate.mayUseCamera, let data = try? offline.encoded(), let text = String(data: data, encoding: .utf8) {
+        if gate.mayUseCamera {
             let cachedDevice = device
             publisher.async {
                 // Follows any in-flight speaking update. The extension also expires state on crash.
-                if let device = cachedDevice ?? Self.findDevice() { _ = Self.write(text, to: device) }
+                if let device = cachedDevice ?? Self.findDevice() { _ = Self.write(offline, to: device) }
             }
         }
         last = offline
@@ -153,7 +162,24 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
                                   mElement: UInt32(kCMIOObjectPropertyElementMain))
     }
 
-    nonisolated private static func findDevice() -> CMIODeviceID? {
+    private func invalidateConnection() {
+        operations.invalidate()
+        device = nil
+        lastDiscovery = 0
+        setCameraInUse(false)
+    }
+
+    private func rememberConnection(_ candidate: CameraConnection) {
+        if let current = device, current.id == candidate.id, current.capabilities == candidate.capabilities {
+            // An older publication completion must not erase the refresh timestamp from a newer use check.
+            if candidate.checkedAt > current.checkedAt { device = candidate }
+        } else {
+            operations.invalidate()
+            device = candidate
+        }
+    }
+
+    nonisolated private static func findDevice() -> CameraConnection? {
         var property = address(UInt32(kCMIOHardwarePropertyDevices))
         var count: UInt32 = 0
         guard CMIOObjectGetPropertyDataSize(CMIOObjectID(kCMIOObjectSystemObject), &property, 0, nil, &count) == noErr,
@@ -174,9 +200,31 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
             let value = uid.takeRetainedValue()
             guard (value as String).uppercased() == deviceUID else { continue }
             var custom = address(0x7374_6E64) // 'stnd'
-            if CMIOObjectHasProperty(device, &custom) { return device }
+            if CMIOObjectHasProperty(device, &custom) {
+                return CameraConnection(id: device, capabilities: readCapabilities(device),
+                                        checkedAt: ProcessInfo.processInfo.systemUptime)
+            }
         }
         return nil
+    }
+
+    /// The optional property is a CFString pointer, not an arbitrary byte buffer. Decode only a tiny value.
+    /// A missing, unreadable or malformed property means the already-shipped robot protocol.
+    nonisolated private static func readCapabilities(_ device: CMIODeviceID) -> AvatarCameraCapabilities {
+        var property = address(0x7374_6176) // 'stav'
+        guard CMIOObjectHasProperty(device, &property) else { return .robotOnly }
+        var bytes: UInt32 = 0
+        let pointerSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard CMIOObjectGetPropertyDataSize(device, &property, 0, nil, &bytes) == noErr,
+              bytes == pointerSize else { return .robotOnly }
+        var raw: Unmanaged<CFString>?
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(device, &property, 0, nil, pointerSize, &used, &raw) == noErr,
+              let raw else { return .robotOnly }
+        let value = raw.takeRetainedValue()
+        guard used == pointerSize, CFGetTypeID(value) == CFStringGetTypeID(),
+              CFStringGetLength(value) <= AvatarCameraCapabilities.maximumEncodedBytes else { return .robotOnly }
+        return .resolve(Data((value as String).utf8))
     }
 
     /// Whether any app is streaming from the device. If the property can't be read, a found
@@ -190,12 +238,15 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
         return running != 0
     }
 
-    nonisolated private static func write(_ text: String, to device: CMIODeviceID) -> OSStatus {
+    nonisolated private static func write(_ state: AvatarState, to camera: CameraConnection) -> OSStatus {
+        // Downconversion happens only at the camera boundary; the preview retains its configured appearance.
+        guard let state = try? camera.capabilities.adapting(state), let data = try? state.encoded(),
+              let text = String(data: data, encoding: .utf8) else { return OSStatus(kCMIOHardwareIllegalOperationError) }
         var property = address(0x7374_6E64)
         let string = text as CFString
         var value = Unmanaged.passUnretained(string)
         return withExtendedLifetime(string) {
-            CMIOObjectSetPropertyData(device, &property, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), &value)
+            CMIOObjectSetPropertyData(camera.id, &property, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), &value)
         }
     }
 
@@ -264,8 +315,7 @@ final class VirtualCameraController: NSObject, ObservableObject, OSSystemExtensi
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         Task { @MainActor in
             self.request = nil
-            self.device = nil
-            self.lastDiscovery = 0
+            self.invalidateConnection()
             if result == .willCompleteAfterReboot {
                 self.status = "Camera setup will finish after restarting the Mac."
             } else {

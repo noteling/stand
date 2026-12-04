@@ -39,12 +39,23 @@ public struct AvatarAppearance: Codable, Equatable, Sendable {
     public let v: Int
     public let style: String
     public let accent: String
+    public let preset: String?
 
-    public static let `default` = try! AvatarAppearance()
+    public static let humanPresets = ["portrait-01", "portrait-02", "portrait-03"]
+    /// Existing robot records remain v1. Human defaults do not rewrite them.
+    public static let robot = try! AvatarAppearance()
+    public static let `default` = try! AvatarAppearance.human()
 
-    public init(v: Int = 1, style: String = "robot", accent: String = "#8B5CF6") throws {
-        guard v == 1 else { throw AvatarDataError.invalid("unsupported appearance version") }
-        guard style == "robot" else { throw AvatarDataError.invalid("unsupported appearance style") }
+    public init(v: Int = 1, style: String = "robot", accent: String = "#8B5CF6", preset: String? = nil) throws {
+        switch (v, style) {
+        case (1, "robot"):
+            guard preset == nil else { throw AvatarDataError.invalid("robot appearance has no preset") }
+        case (2, "human"):
+            guard let preset, Self.humanPresets.contains(preset) else {
+                throw AvatarDataError.invalid("unsupported human portrait preset")
+            }
+        default: throw AvatarDataError.invalid("unsupported appearance version or style")
+        }
         guard accent.utf8.count == 7, accent.first == "#",
               accent.dropFirst().unicodeScalars.allSatisfy({
                   (48...57).contains($0.value) || (65...70).contains($0.value) || (97...102).contains($0.value)
@@ -52,16 +63,23 @@ public struct AvatarAppearance: Codable, Equatable, Sendable {
         self.v = v
         self.style = style
         self.accent = accent.uppercased()
+        self.preset = preset
     }
 
-    private enum CodingKeys: String, CodingKey { case v, style, accent }
+    public static func human(preset: String = "portrait-01", accent: String = "#8B5CF6") throws -> Self {
+        try Self(v: 2, style: "human", accent: accent, preset: preset)
+    }
+
+    private enum CodingKeys: String, CodingKey { case v, style, accent, preset }
 
     public init(from decoder: Decoder) throws {
-        try rejectUnknownKeys(decoder, allowed: ["v", "style", "accent"])
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(v: values.decode(Int.self, forKey: .v),
+        let version = try values.decode(Int.self, forKey: .v)
+        try rejectUnknownKeys(decoder, allowed: version == 1 ? ["v", "style", "accent"] : ["v", "style", "accent", "preset"])
+        try self.init(v: version,
                       style: values.decode(String.self, forKey: .style),
-                      accent: values.decode(String.self, forKey: .accent))
+                      accent: values.decode(String.self, forKey: .accent),
+                      preset: values.decodeIfPresent(String.self, forKey: .preset))
     }
 
     public static func decode(_ data: Data) throws -> AvatarAppearance {
@@ -103,7 +121,7 @@ public struct AvatarState: Codable, Equatable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(v: values.decode(Int.self, forKey: .v), name: values.decode(String.self, forKey: .name),
                       role: values.decodeIfPresent(String.self, forKey: .role) ?? "",
-                      appearance: values.decodeIfPresent(AvatarAppearance.self, forKey: .appearance) ?? .default,
+                      appearance: values.decodeIfPresent(AvatarAppearance.self, forKey: .appearance) ?? .robot,
                       activity: values.decode(AvatarActivity.self, forKey: .activity),
                       mouth: values.decodeIfPresent(Double.self, forKey: .mouth) ?? 0)
     }
@@ -119,8 +137,8 @@ public struct AvatarState: Codable, Equatable, Sendable {
         return data
     }
 
-    public func updating(activity: AvatarActivity? = nil, mouth: Double? = nil) throws -> AvatarState {
-        try AvatarState(v: v, name: name, role: role, appearance: appearance,
+    public func updating(activity: AvatarActivity? = nil, mouth: Double? = nil, appearance: AvatarAppearance? = nil) throws -> AvatarState {
+        try AvatarState(v: v, name: name, role: role, appearance: appearance ?? self.appearance,
                         activity: activity ?? self.activity, mouth: mouth ?? self.mouth)
     }
 }

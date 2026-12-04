@@ -10,7 +10,7 @@
     <key>CFBundleName</key><string>Stand Camera</string>
     <key>CFBundlePackageType</key><string>SYSX</string>
     <key>CFBundleShortVersionString</key><string>0.2.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>NSSystemExtensionUsageDescription</key>
     <string>Stand Camera shows the employee's animated face as a camera you can select in a meeting.</string>
