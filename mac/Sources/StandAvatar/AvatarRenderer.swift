@@ -43,6 +43,9 @@ public enum AvatarRenderer {
              color: color(0xD6DDEF), weight: "Medium")
 
         context.saveGState()
+        if state.appearance.style == "human" {
+            HumanPortrait.draw(state: state, in: context, time: time)
+        } else {
         let bob = offline ? 0 : sin(time * 1.5) * 3
         context.translateBy(x: 0, y: bob)
         // Shoulders and neck give the portrait a presence without pretending to be a person.
@@ -108,6 +111,7 @@ public enum AvatarRenderer {
                 context.setFillColor(light.copy(alpha: bright ? 1 : 0.25)!)
                 context.fillEllipse(in: CGRect(x: 878 + n * 23, y: 489, width: 12, height: 12))
             }
+        }
         }
         context.restoreGState()
 

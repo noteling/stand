@@ -56,7 +56,7 @@ private func publicIdentity() throws {
 }
 
 private func appearanceValidation() throws {
-    try check(try AvatarAppearance.decode(Data(##"{"v":1,"style":"robot","accent":"#8B5CF6"}"##.utf8)) == .default,
+    try check(try AvatarAppearance.decode(Data(##"{"v":1,"style":"robot","accent":"#8B5CF6"}"##.utf8)) == .robot,
               "A versioned configuration must decode")
     for json in [##"{}"##, ##"{"v":2,"style":"robot","accent":"#8B5CF6"}"##,
                  ##"{"v":true,"style":"robot","accent":"#8B5CF6"}"##,
@@ -158,7 +158,7 @@ private func visiblePublicStates() throws {
 }
 
 private func mouthAndBlink() throws {
-    let speaking = try AvatarState(name: "Aster", activity: .speaking, mouth: 0)
+    let speaking = try AvatarState(name: "Aster", appearance: .robot, activity: .speaking, mouth: 0)
     let closed = try renderBytes(speaking)
     let opened = try renderBytes(speaking.updating(mouth: 0.9))
     try check(closed != opened, "The mouth must reflect the playback envelope")
@@ -246,13 +246,19 @@ do {
         ("concurrent callbacks and flush", concurrentCallbacks),
         ("headless public-state frames", visiblePublicStates),
         ("mouth and blink frames", mouthAndBlink),
-        ("camera gating", cameraGate)
+        ("camera gating", cameraGate),
+        ("human appearance schema and legacy records", humanAppearanceChecks),
+        ("human portrait animation and presets", humanRenderingChecks),
+        ("running camera capabilities and legacy downgrade", cameraCapabilityChecks)
     ]
     for (name, scenario) in scenarios {
         try scenario()
         print("PASS " + name)
     }
-    if arguments.count == 2 { try renderFixtures(at: arguments[1]) }
+    if arguments.count == 2 {
+        try renderFixtures(at: arguments[1])
+        try renderHumanFixtures(at: arguments[1])
+    }
     print("PASS all \(scenarios.count) avatar checks")
 } catch {
     fputs("AvatarChecks failed: \(error)\n", stderr)

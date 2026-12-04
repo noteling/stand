@@ -36,6 +36,8 @@ final class SessionController: ObservableObject {
     @Published var standSpeaking = false
     @Published var roomSpeaking = false
     @Published private(set) var faceName = "Stand"
+    @Published private(set) var faceChoice = AvatarAppearance.default.preset ?? "portrait-01"
+    @Published private(set) var employeeFaceManaged = false
     let virtualCamera = VirtualCameraController()
     @Published var floorOpen = false
     @Published var lookingUp = false
@@ -150,6 +152,7 @@ final class SessionController: ObservableObject {
     private var avatarWindow: AvatarWindowController?
     private var faceIdentity = try! AvatarState(name: "Stand", role: "Meeting attendant")
     private var faceHasJoined = false
+    private var standaloneFaceAppearance = AvatarAppearance.default
     private var linkedCheck: Timer?
     private var briefSave: DispatchWorkItem?
     private var startedAt = Date()
@@ -195,6 +198,11 @@ final class SessionController: ObservableObject {
         if live, let last = UserDefaults.standard.string(forKey: "StandVoice"), voices.contains(where: { $0.name == last }) { voice = last }
         brief = Project.brief(root: root)
         guard live else { return }
+        if let saved = UserDefaults.standard.data(forKey: "StandFaceAppearance"),
+           let appearance = try? AvatarAppearance.decode(saved) {
+            standaloneFaceAppearance = appearance
+            faceChoice = appearance.preset ?? "robot"
+        }
         resetFaceIdentity()
         // The 50 ms face clock runs only while the preview is open or a meeting app takes
         // Stand Camera's frames; only a signed camera build ever looks for the camera.
@@ -241,10 +249,32 @@ final class SessionController: ObservableObject {
         avatarWindow?.show()
     }
 
+    /// Standalone appearance is a local preference. Connected employees retain their
+    /// own durable Synthetics appearance; this menu cannot override their identity.
+    func chooseFace(_ choice: String) {
+        guard phase == .idle, !employeeFaceManaged else { return }
+        let appearance: AvatarAppearance?
+        if choice == "robot" {
+            appearance = try? AvatarAppearance(accent: standaloneFaceAppearance.accent)
+        } else {
+            appearance = try? .human(preset: choice, accent: standaloneFaceAppearance.accent)
+        }
+        guard let appearance else { return }
+        standaloneFaceAppearance = appearance
+        faceChoice = appearance.preset ?? "robot"
+        if isLive, let data = try? JSONEncoder().encode(appearance) {
+            UserDefaults.standard.set(data, forKey: "StandFaceAppearance")
+        }
+        resetFaceIdentity()
+        refreshFace()
+    }
+
     private func resetFaceIdentity() {
         let employee = root.map { BrainSettings.load(root: $0).connectionMode == "synthetics" } ?? false
+        employeeFaceManaged = employee
         faceName = employee ? "Employee" : "Stand"
-        faceIdentity = try! AvatarState(name: faceName, role: employee ? "Connect to load identity" : "Meeting attendant")
+        faceIdentity = try! AvatarState(name: faceName, role: employee ? "Connect to load identity" : "Meeting attendant",
+                                       appearance: employee ? .robot : standaloneFaceAppearance)
         faceHasJoined = false
         avatarAudio.flush()
     }
@@ -256,7 +286,7 @@ final class SessionController: ObservableObject {
                                             appearance: identity.appearance)) ?? faceIdentity
         } else {
             faceName = "Stand"
-            faceIdentity = try! AvatarState(name: "Stand", role: "Meeting attendant")
+            faceIdentity = try! AvatarState(name: "Stand", role: "Meeting attendant", appearance: standaloneFaceAppearance)
         }
         faceHasJoined = true
     }

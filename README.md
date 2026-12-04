@@ -23,8 +23,9 @@ A small panel floats above your call. Before a meeting it holds what Stand is gi
 
 Every session is saved in `runs/` with a recording, a transcript and a summary.
 
-Stand also has a public animated face preview and a native macOS virtual camera. In Synthetics mode,
-the face uses the connected employee's identity and appearance. See [face and camera setup](docs/camera.md).
+Stand also has an illustrated human face preview and a native macOS virtual camera. Choose from three
+portraits or the original robot. In Synthetics mode, the face uses the connected employee's identity
+and saved appearance. See [face and camera setup](docs/camera.md).
 
 ### A talk about one of your systems
 
