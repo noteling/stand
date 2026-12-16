@@ -910,3 +910,76 @@ final class SessionController: ObservableObject {
         }
     }
 }
+
+extension SessionController {
+    /// --probe launch: no permissions, audio devices, network or employee.
+    static func checkLaunch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("brain.json")
+        precondition(BrainSettings.file(root: root) == file, "Unset STAND_BRAIN")
+        let config = Data(#"{"allowLaunchURL":true,"connectionMode":"synthetics","syntheticsHome":"/fixture","syntheticsKeyFile":"/fixture/key"}"#.utf8)
+        try config.write(to: file)
+        let c = SessionController(live: false, fixtureRoot: root)
+        let attend = [URL(string: "stand://attend")!]
+        let end = [URL(string: "stand://end")!]
+        var mic: CheckedContinuation<Bool, Never>?
+        var opened: CheckedContinuation<Void, Never>?
+        var closes = 0
+        c.permission = { await withCheckedContinuation { mic = $0 } }
+        c.openMeeting = { _, settings in
+            precondition(settings.launchedByURL && settings.attending && settings.brief == "fresh")
+            await withCheckedContinuation { opened = $0 }
+            return { closes += 1 }
+        }
+        func until(_ done: () -> Bool) async throws {
+            for _ in 0..<200 {
+                if done() { return }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            throw StandError("Launch state timed out")
+        }
+        c.talk = "prepared.md"
+        c.brief = "stale"
+        c.handle(attend)
+        precondition(c.phase == .idle)
+        try Project.saveBrief("fresh", root: root)
+        c.briefSave = DispatchWorkItem {}
+        c.handle(attend)
+        precondition(c.phase == .idle && c.brief == "stale")
+        c.briefSave = nil
+        for early in [true, false] {
+            c.handle(attend)
+            c.handle(attend)
+            try await until { mic != nil }
+            precondition(c.phase == .connecting && c.attending && c.brief == "fresh")
+            if !early {
+                mic!.resume(returning: true)
+                mic = nil
+                try await until { opened != nil }
+            }
+            try Data("{}".utf8).write(to: file)
+            c.handle(end)
+            precondition(c.phase == .connecting)
+            try config.write(to: file)
+            c.handle(end)
+            c.handle(end)
+            c.handle(attend)
+            precondition(c.phase == .stopping)
+            mic?.resume(returning: true)
+            mic = nil
+            opened?.resume()
+            opened = nil
+            try await until { c.phase == .idle }
+            precondition(opened == nil && closes == (early ? 0 : 1))
+            precondition(!c.attending && c.talk == "prepared.md")
+        }
+        c.start()
+        try await until { mic != nil }
+        precondition(!c.attending)
+        mic!.resume(returning: false)
+        try await until { c.phase == .idle }
+        print("PASS  URL brief, Attend, repeated requests and cancellation before audio")
+    }
+}
