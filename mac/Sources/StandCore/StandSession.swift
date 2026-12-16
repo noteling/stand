@@ -3308,7 +3308,8 @@ public final class StandSession {
     private func say(_ request: SayRequest) {
         guard let sayer else { return }
         func refuse(_ reason: String) {
-            record("say_done", detail: "refused \(reason): \(request.id)")
+            // After the close the run is written and its log shut: the answer still goes back.
+            if !isClosed { record("say_done", detail: "refused \(reason): \(request.id)") }
             sayer.sayDone(request.id, .refused(reason))
         }
         guard isOpen, !isClosed, speaker != nil else { refuse("not_ready"); return }
