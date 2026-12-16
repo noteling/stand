@@ -1843,7 +1843,7 @@ enum SyntheticsProbe {
                    "\(dones(employee, "f"))")
         } catch { report("S8 failure", false, "\(error)") }
 
-        // S9. Refusals, never queued: busy (a say playing; the voice model sounding), wrong meeting, empty, not ready.
+        // S9. Refusals, never queued: busy (a say asked for or playing; the voice model sounding), wrong meeting, empty, not ready.
         do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker()
             let (s, voice, _, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
@@ -1853,6 +1853,9 @@ enum SyntheticsProbe {
             try await wait("refusals") { dones(employee, "w").count + dones(employee, "e").count == 2 }
             employee.say("a", line)
             try await wait("speech asked") { speaker.requests.count == 1 }
+            // Asked for but not sounding yet (no audio, so nothing scheduled): still busy.
+            employee.say("p", "A line before the first sounds.")
+            try await wait("busy before sound") { !dones(employee, "p").isEmpty }
             speaker.send(second); _ = s.log
             employee.say("b", "A second line.")
             try await wait("busy") { !dones(employee, "b").isEmpty }
@@ -1869,9 +1872,9 @@ enum SyntheticsProbe {
             employee.say("n", line)
             try await wait("not ready") { !dones(employee, "n").isEmpty }
             report("S9 refusals", dones(employee, "w") == [.refused("wrong_meeting")] && dones(employee, "e") == [.refused("empty")]
-                   && dones(employee, "b") == [.refused("busy")] && firstStill && dones(employee, "v") == [.refused("busy")]
+                   && dones(employee, "p") == [.refused("busy")] && dones(employee, "b") == [.refused("busy")] && firstStill && dones(employee, "v") == [.refused("busy")]
                    && dones(employee, "n") == [.refused("not_ready")] && speaker.requests.count == 1,
-                   "w \(dones(employee, "w")), e \(dones(employee, "e")), b \(dones(employee, "b")), first kept \(firstStill), v \(dones(employee, "v")), n \(dones(employee, "n")), speech asked \(speaker.requests.count)")
+                   "w \(dones(employee, "w")), e \(dones(employee, "e")), p \(dones(employee, "p")), b \(dones(employee, "b")), first kept \(firstStill), v \(dones(employee, "v")), n \(dones(employee, "n")), speech asked \(speaker.requests.count)")
         } catch { report("S9 refusals", false, "\(error)") }
 
         // S10. A look-up while the line plays doesn't cut it, and its answer doesn't sound over it.
