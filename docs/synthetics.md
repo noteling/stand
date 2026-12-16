@@ -38,6 +38,31 @@ The voice app's incidental provider routing/key environment is excluded from the
 comes from the employee's saved CLI setup. An employee work session cannot launch this host adapter by
 stripping its own run fence through Stand.
 
+## Optional Mac launch links
+
+Leave this off unless you trust other apps and links on this Mac. **Any caller**
+can ask Stand to start listening with the configured employee or end the
+current session, including one started from the panel. The URL does not
+authenticate the caller. Stand adds no confirmation dialog.
+
+To enable both actions, add `"allowLaunchURL": true` to the employee configuration
+above. Use the JSON boolean, not a string or number. In a packaged installation
+the files are normally `~/Stand/brain.json` and `~/Stand/brief.md`.
+
+- `open 'stand://attend'` requests Attend from idle, even if the panel remembers
+  a prepared talk. Finish editing and saving the brief first. Stand reads the
+  UTF-8 file afresh; an empty file works, a missing or unreadable one does not.
+  Microphone permission, voice setup and employee checks still apply.
+- `open 'stand://end'` requests stop. During startup this cancels the attempt;
+  a pending permission prompt or connection may take time to finish before
+  Stand returns to idle. A second start while busy is ignored.
+
+Send one exact URL at a time, without a trailing slash, query or fragment.
+Never put the brief or credentials in a URL. A successful `open` does not
+confirm Stand joined or stopped; check the panel. These links do not control
+Zoom. Remove the flag or set it to false to disable both links. This does
+not stop a running meeting; use the panel to end it.
+
 ## Who controls speech
 
 The voice must ask the employee through `look_it_up` before every substantive response, including an

@@ -154,6 +154,7 @@ final class SessionController: ObservableObject {
     private var faceHasJoined = false
     private var standaloneFaceAppearance = AvatarAppearance.default
     private var linkedCheck: Timer?
+    private var briefSaveFailed = false
     private var briefSave: DispatchWorkItem?
     private var startedAt = Date()
     private let root: URL?
@@ -353,7 +354,7 @@ final class SessionController: ObservableObject {
         case .end: stop()
         case .attend:
             guard phase == .idle, preparing == nil else { return }
-            guard briefSave == nil, let fresh = try? LaunchAction.readBrief(root: root) else {
+            guard briefSave == nil, !briefSaveFailed, let fresh = try? LaunchAction.readBrief(root: root) else {
                 message = "Finish saving brief.md before joining by URL."
                 return
             }
@@ -725,8 +726,12 @@ final class SessionController: ObservableObject {
     private func saveBriefNow() {
         briefSave?.cancel()
         briefSave = nil
+        briefSaveFailed = false
         guard isLive, let root, brief.trimmingCharacters(in: .whitespacesAndNewlines) != Project.brief(root: root) else { return }
-        do { try Project.saveBrief(brief, root: root) } catch { message = "The brief could not be saved: \(error.localizedDescription)" }
+        do { try Project.saveBrief(brief, root: root) } catch {
+            briefSaveFailed = true
+            message = "The brief could not be saved: \(error.localizedDescription)"
+        }
     }
 
     // MARK: Where the notes come from
@@ -981,6 +986,7 @@ extension SessionController {
         var opened: CheckedContinuation<Void, Never>?
         var closes = 0
         c.permission = { await withCheckedContinuation { mic = $0 } }
+        let realOpen = c.openMeeting
         c.openMeeting = { _, settings in
             precondition(settings.launchedByURL && settings.attending && settings.brief == "fresh")
             await withCheckedContinuation { opened = $0 }
@@ -1002,6 +1008,21 @@ extension SessionController {
         c.handle(attend)
         precondition(c.phase == .idle && c.brief == "stale")
         c.briefSave = nil
+        c.briefSaveFailed = true
+        c.handle(attend)
+        precondition(c.phase == .idle && c.brief == "stale")
+        c.briefSaveFailed = false
+        let fakeOpen = c.openMeeting
+        c.openMeeting = realOpen
+        c.handle(attend)
+        try await until { mic != nil }
+        try Data("{}".utf8).write(to: file)
+        mic!.resume(returning: true)
+        mic = nil
+        try await until { c.phase == .idle }
+        precondition(c.message == "Stand URL launch is not enabled for an employee.")
+        try config.write(to: file)
+        c.openMeeting = fakeOpen
         for early in [true, false] {
             c.handle(attend)
             c.handle(attend)

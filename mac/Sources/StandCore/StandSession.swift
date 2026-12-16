@@ -636,16 +636,14 @@ public final class StandSession {
     // MARK: Running it
 
     public func open() async throws {
-        // Linked repositories are checked first, so the notes are as they stand on GitHub now.
-        // The key first: without it nothing else is worth starting.
-        let key = try voiceKey?() ?? Project.geminiKey(root: root)
-        voice = try Voices.named(settings.voice, root: root).name
         let brainSettings = BrainSettings.load(root: root)
         // Recheck after the microphone prompt. Use this same snapshot for the
         // employee process even if brain.json changes while we connect.
         if settings.launchedByURL && !brainSettings.permitsLaunch {
             throw StandError("Stand URL launch is not enabled for an employee.")
         }
+        let key = try voiceKey?() ?? Project.geminiKey(root: root)
+        voice = try Voices.named(settings.voice, root: root).name
         if brainSettings.connectionMode == "synthetics", !settings.attending {
             throw StandError("Synthetics mode currently joins a discussion. Choose Attend, without a prepared Stand talk.")
         }
