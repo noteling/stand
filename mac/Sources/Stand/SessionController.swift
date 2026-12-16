@@ -73,7 +73,7 @@ final class SessionController: ObservableObject {
     /// The pages the chosen talk names that are not there, each in a sentence: a document that
     /// is not in the folders Stand was given, or a heading its document does not have.
     @Published var talkPagesMissing = [String]()
-    var attending: Bool { talk.isEmpty }
+    var attending: Bool { urlMeeting || talk.isEmpty }
     /// The voices Stand can speak with, and the one chosen, by name. The choice is kept on this Mac.
     @Published var voices = [Voice]()
     @Published var voice = Voices.usual {
@@ -89,7 +89,7 @@ final class SessionController: ObservableObject {
     @Published var hearing: String?
 
     /// What the human wrote about the next meeting. Kept in brief.md.
-    @Published var brief = "" { didSet { if brief != oldValue { briefChanged() } } }
+    @Published var brief = "" { didSet { if !loadingBrief && brief != oldValue { briefChanged() } } }
     /// "14 files from 2 places", or what is wrong.
     @Published var notesLine = "Looking for notes…"
     @Published var sources = [SourceRow]()
@@ -177,10 +177,10 @@ final class SessionController: ObservableObject {
     /// `live` is false for a controller that only draws a picture of the panel: it reads
     /// nothing from the network and starts no timers. `sampleVolume` is how loud a sample
     /// of a voice is played; zero is for checking "Hear it" without a sound.
-    init(live: Bool = true, sampleVolume: Float = 1) {
+    init(live: Bool = true, sampleVolume: Float = 1, fixtureRoot: URL? = nil) {
         isLive = live
         samplePlayer = SpeechPlayer(volume: sampleVolume)
-        root = try? Project.root()
+        root = fixtureRoot ?? (try? Project.root())
         guard let root else {
             message = "Stand's text files were not found. Rebuild the app from the repo with mac/scripts/build.sh."
             notesLine = "No notes"
@@ -337,8 +337,38 @@ final class SessionController: ObservableObject {
         avatarWindow?.close()
     }
 
-    func start() {
+    private var loadingBrief = false
+    private var urlMeeting = false
+    private var attempt: UUID?
+    private var connecting: Task<Void, Never>?
+    private var permission: () async -> Bool = { await AudioIO.microphoneAllowed() }
+    private var openMeeting: (StandSession, StandSession.Settings) async throws -> (() -> Void) = { session, _ in
+        try await session.open()
+        return { session.closeAndWait(reason: "cancelled during connection") }
+    }
+
+    func handle(_ urls: [URL]) {
+        guard let root, let action = LaunchAction(urls, root: root) else { return }
+        switch action {
+        case .end: stop()
+        case .attend:
+            guard phase == .idle, preparing == nil else { return }
+            guard briefSave == nil, let fresh = try? LaunchAction.readBrief(root: root) else {
+                message = "Finish saving brief.md before joining by URL."
+                return
+            }
+            loadingBrief = true
+            brief = fresh
+            loadingBrief = false
+            start(urlBrief: fresh)
+        }
+    }
+
+    func start(urlBrief: String? = nil) {
         guard phase == .idle else { return }
+        let id = UUID()
+        attempt = id
+        urlMeeting = urlBrief != nil
         resetFaceIdentity()
         phase = .connecting
         message = nil
@@ -350,22 +380,27 @@ final class SessionController: ObservableObject {
         samplePlayer.stop() // a sample of a voice must not play on into the meeting
         hearing = nil
         playWhenFetched = nil
-        saveBriefNow()
-        Task {
+        if !urlMeeting { saveBriefNow() }
+        connecting = Task {
+            defer { connecting = nil }
             do {
-                let root = try Project.root()
-                guard await AudioIO.microphoneAllowed() else {
+                try Task.checkCancellation()
+                guard let root else { throw StandError("Stand's files were not found.") }
+                let allowed = await permission()
+                try Task.checkCancellation()
+                guard allowed else {
                     throw StandError("Stand needs the microphone. Allow it in System Settings > Privacy & Security > Microphone, then start again.")
                 }
                 var settings = StandSession.Settings()
-                settings.talk = talk
-                settings.brief = brief
+                settings.launchedByURL = urlMeeting
+                settings.talk = urlMeeting ? "" : talk
+                settings.brief = urlBrief ?? brief
                 settings.voice = voice
                 settings.echoSettle = 1.0 // the echo canceller leaks Stand's first second
                 let session = StandSession(root: root, label: "app", settings: settings)
                 // A talk that names pages for its sections is given with them up in a window,
                 // Stand's own or one in Chrome, which its human shares in the call. Stand moves it.
-                if let screen = openScreen(root: root) {
+                if !urlMeeting, let screen = openScreen(root: root) {
                     session.screen = screen
                     screenSays = "Share \(screen.toShare) in the call. Stand changes its pages."
                 }
@@ -382,9 +417,18 @@ final class SessionController: ObservableObject {
                     audio?.flush()
                 }
                 session.onUpdate = { [weak self] update in
-                    Task { @MainActor in self?.apply(update) }
+                    Task { @MainActor in
+                        guard let self, self.attempt == id else { return }
+                        if case .closed = update, self.session == nil { return }
+                        self.apply(update)
+                    }
                 }
-                try await session.open()
+                let cleanUp = try await openMeeting(session, settings)
+                if Task.isCancelled || session.closed {
+                    cleanUp()
+                    throw CancellationError()
+                }
+                precondition(isLive, "Offline probe reached audio startup")
                 adoptFaceIdentity(from: session)
                 audio.onHeard = { [weak session] pcm in session?.hear(pcm) }
                 do {
@@ -408,7 +452,9 @@ final class SessionController: ObservableObject {
                 refreshSources(check: false) // the session has just checked the linked repositories itself
             } catch {
                 avatarAudio.flush()
-                message = "\(error)"
+                attempt = nil
+                urlMeeting = false
+                message = Task.isCancelled ? nil : "\(error)"
                 // A key the service will not take is asked for again, the way a missing one is.
                 if message == GeminiLive.keyRefused { needsKey = true }
                 phase = .idle
@@ -464,6 +510,11 @@ final class SessionController: ObservableObject {
     }
 
     func stop() {
+        if phase == .connecting {
+            phase = .stopping
+            connecting?.cancel()
+            return
+        }
         guard phase == .running else { return }
         phase = .stopping
         avatarAudio.flush()
@@ -894,6 +945,8 @@ final class SessionController: ObservableObject {
             if phase != .stopping { message = "The session ended: \(reason)" }
             addUpSpend()
             session = nil
+            attempt = nil
+            urlMeeting = false
             standSpeaking = false
             roomSpeaking = false
             lookingUp = false

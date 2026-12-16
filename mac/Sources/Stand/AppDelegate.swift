@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         set { UserDefaults.standard.set(newValue, forKey: "hideFromScreenSharing") }
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        controller.handle(urls)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = menu()
 

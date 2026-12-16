@@ -666,6 +666,7 @@ public final class StandSession {
             }
         }
         let checked = brainSettings.connectionMode == "synthetics" ? [] : await LinkedRepos.refresh(root: root, sources: library.sources, waitingAtMost: settings.linkedCheckSeconds)
+        try Task.checkCancellation()
         if let brainFactory { brain = try brainFactory() }
         else { brain = try BrainFactory.make(root: root, brief: settings.brief, settings: brainSettings) }
         if let employee = brain as? EmployeeBrain {
@@ -707,8 +708,10 @@ public final class StandSession {
         var brainProblem: String?
         if let starting = brain {
             let startSeconds = starting is EmployeeBrain ? max(95, settings.brainStartSeconds) : settings.brainStartSeconds
+            try Task.checkCancellation()
             brainProblem = await Self.within(startSeconds) { await starting.start() }
                 ?? "it was not ready after \(Int(startSeconds)) seconds"
+            try Task.checkCancellation()
             if brainProblem == "" { brainProblem = nil }
             if brainProblem != nil {
                 starting.stop()
@@ -896,10 +899,12 @@ public final class StandSession {
         let quietTool = try Project.read(attending ? "prompts/attend-tool-nothing-to-say.txt" : "prompts/tool-nothing-to-say.txt", root: root)
         instructionsCharacters = instructions.count
         let memory = settings.memory(instructionsCharacters: instructions.count)
+        try Task.checkCancellation()
         try await live.connect(apiKey: key, instructions: instructions, model: model, voice: voice, lookUp: lookUpTool, quiet: quietTool, askHuman: askHumanTool,
                                showPage: showPageTool, scrollPage: scrollPageTool, floor: !attending, marksActivity: settings.marksActivity, context: memory,
                                employeeResponses: employeeMode, hearing: hearing)
 
+        try Task.checkCancellation()
         try queue.sync {
             t0 = Date() // session time counts from the moment the voice model is connected
             // The run folder is created only once connected, so a failed connection leaves nothing behind.
