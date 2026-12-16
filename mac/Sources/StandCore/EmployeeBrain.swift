@@ -35,6 +35,40 @@ public extension EmployeeBrain {
     func answer(_ question: String, purpose: String) async throws -> String { try await answer(question) }
 }
 
+/// stand#30: one line the employee chose to say itself (Floor's `say`), opt-in `syntheticsSay`.
+public struct SayRequest: Sendable, Equatable {
+    public let meeting: String
+    public let id: String
+    public let text: String
+    public init(meeting: String, id: String, text: String) { self.meeting = meeting; self.id = id; self.text = text }
+}
+
+/// How a `say` ended: exactly one per `say`, sent back as `say_done`.
+public enum SayOutcome: Sendable, Equatable {
+    /// Stand's audio timeline ran out (`playUntil`), after this many seconds of sound.
+    case played(seconds: Double)
+    /// Stopped after this many seconds of sound: `hush`, `room_spoke`, `note` or `meeting_end`.
+    case cut(at: Double, reason: String)
+    /// Speech failed: before any sound (`cutAt` nil) or part-way.
+    case failed(reason: String, cutAt: Double?)
+    /// Never started: `busy`, `wrong_meeting`, `not_ready` or `empty`.
+    case refused(String)
+
+    /// The `say_done` line, without `v` (the connection adds it).
+    public func line(id: String) -> [String: Any] {
+        [:] // stand#30 fail-first stub
+    }
+}
+
+/// The employee's side of `say`. Brains that don't speak the wire keep the defaults: no line
+/// ever arrives, and an outcome goes nowhere.
+public protocol EmployeeSaying: AnyObject {
+    /// The meeting this connection named in `begin`; a `say` for another is refused.
+    var meetingID: String { get }
+    var onSay: (@Sendable (SayRequest) -> Void)? { get set }
+    func sayDone(_ id: String, _ outcome: SayOutcome)
+}
+
 /// One correlated employee answer permits one voice turn. Never permits speech on a
 /// timeout, old answer, interruption, new request or reconnection. Content fidelity
 /// inside the permitted turn is still a voice-model property, not proven by this gate.

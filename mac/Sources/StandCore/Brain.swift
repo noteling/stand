@@ -70,6 +70,10 @@ public struct BrainSettings {
     /// wrote it, through a text-to-speech stream in the session's voice, and the voice model only
     /// learns it (stand voice fidelity). Off, the voice model says the answer itself, as before.
     public var syntheticsVerbatim = false
+    /// Synthetics mode only, off by default (stand#30): the employee may send one line of its own
+    /// (Floor's `say`), played as written like a verbatim answer, with one `say_done` back.
+    /// `begin` lists it under `accepts`; off, the wire is as before. Only a JSON `true` turns it on.
+    public var syntheticsSay = false
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
     /// A file of MCP servers for the brain, in Claude Code's own format ({"mcpServers": {…}}),
