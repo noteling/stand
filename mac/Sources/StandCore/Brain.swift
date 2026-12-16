@@ -33,6 +33,12 @@ public struct BrainAsk: Sendable {
 public struct BrainSettings {
     /// "api", "claudeCode", or "auto": the API when a key or a gateway is configured, the CLI otherwise.
     public var connectionMode = "auto"
+    public var allowLaunchURL = false
+    public var permitsLaunch: Bool {
+        allowLaunchURL && connectionMode == "synthetics"
+            && !syntheticsHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !syntheticsKeyFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     public var syntheticsHome = ""
     public var syntheticsKeyFile = ""
     public var syntheticsPython = "/usr/bin/python3"
@@ -134,6 +140,7 @@ public struct BrainSettings {
             if let code = text("syntheticsLanguage"), Hearing.isLanguageCode(code) { settings.syntheticsLanguage = code }
             settings.syntheticsVerbatim = json["syntheticsVerbatim"] as? Bool ?? false
             // Only a JSON true: a number 1 bridges to Bool, so the type is checked (stand#30).
+            if let flag = json["allowLaunchURL"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() { settings.allowLaunchURL = flag.boolValue }
             if let flag = json["syntheticsSay"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() { settings.syntheticsSay = flag.boolValue }
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
@@ -227,7 +234,10 @@ public enum BrainFactory {
     }
 
     public static func make(root: URL, brief: String? = nil) throws -> Brain? {
-        let settings = BrainSettings.load(root: root)
+        try make(root: root, brief: brief, settings: BrainSettings.load(root: root))
+    }
+
+    static func make(root: URL, brief: String?, settings: BrainSettings) throws -> Brain? {
         if settings.connectionMode == "synthetics" {
             guard !settings.syntheticsHome.isEmpty, !settings.syntheticsKeyFile.isEmpty else {
                 throw StandError("Synthetics mode needs syntheticsHome and syntheticsKeyFile in brain.json.")

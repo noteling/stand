@@ -21,6 +21,7 @@ enum Probe {
     static let modes = ["connect", "selfhear", "otherapp", "tap", "brain", "sources", "doctor", "report", "marker", "spend", "prompter", "prepare", "voice", "screen", "page", "watch", "ear", "synthetics", "camera-output"]
 
     static func run(mode: String, arguments args: [String]) async throws {
+        if mode == "launch" { return try await SessionController.checkLaunch() }
         guard modes.contains(mode) else {
             throw StandError("usage: Stand --probe connect | selfhear | otherapp | tap | sources | doctor | report | spend | marker <run> | ear <run> | prompter <run> | watch <run> | screen <talk.md> | page <address> | panel | brain \"question\" | prepare \"what the meeting is\" | voice [name …]  [--raw] [--no-system-audio] [--seconds N]")
         }
