@@ -93,6 +93,10 @@ enum SyntheticsProbe {
         try check(humanQuestions.value == 0, "the voice cannot create its own human questions")
 
         let pcm = PCM.data([Int16](repeating: 10_000, count: 2400))
+        // The permitted answer is still sounding at the boundaries below (ten seconds), so what they
+        // cut is speech being heard: with only 0.1 s it had often run out before the look-up was
+        // answered, the boundary counted as a dropped turn, and the face check raced the clock.
+        let answer = PCM.data([Int16](repeating: 10_000, count: 240_000))
         voice.emit(.said("independent content")); voice.emit(.audio(pcm))
         _ = session.log // drain the real session queue
         try check(played.value == 0 && session.lines.isEmpty, "unrequested voice output must never play or become a spoken line")
@@ -103,19 +107,19 @@ enum SyntheticsProbe {
         _ = session.log
         try check(played.value == 0, "no speech while the employee is thinking")
         try await wait("first employee answer") { voice.responseCount > 0 }
-        voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(pcm)); voice.emit(.turnComplete)
+        voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(answer)); voice.emit(.turnComplete)
         _ = session.log
-        try check(played.value == pcm.count, "correlated employee answer permits its voice turn")
+        try check(played.value == answer.count, "correlated employee answer permits its voice turn")
         try check(avatar.mouthLevel(at: 10.01) > 0, "permitted playback supplies the face envelope")
         voice.emit(.audio(pcm)); _ = session.log
-        try check(played.value == pcm.count, "a completed turn cannot reuse its permit")
+        try check(played.value == answer.count, "a completed turn cannot reuse its permit")
 
         for (number, boundary) in [LiveEvent.interrupted, .reconnected("fixture")].enumerated() {
             let before = voice.responseCount
             voice.emit(.lookUp(id: "cut-\(number)", question: "A response"))
             try await wait("response before boundary") { voice.responseCount > before }
             voice.emit(boundary); voice.emit(.audio(pcm)); _ = session.log
-            try check(played.value == pcm.count, "interruption/reconnection revokes permission")
+            try check(played.value == answer.count, "interruption/reconnection revokes permission")
             try check(avatar.mouthLevel(at: 10.01) == 0, "interruption/reconnection clears the face envelope")
         }
         let beforeCorrection = voice.responseCount
@@ -123,12 +127,12 @@ enum SyntheticsProbe {
         session.tell("A correction before the response"); _ = session.log
         try await wait("overtaken response") { voice.responseCount > beforeCorrection }
         voice.emit(.audio(pcm)); _ = session.log
-        try check(played.value == pcm.count, "a panel correction invalidates an earlier response")
+        try check(played.value == answer.count, "a panel correction invalidates an earlier response")
         let beforeFailure = voice.responseCount
         voice.emit(.lookUp(id: "fail", question: "fail"))
         try await wait("failed response") { voice.responseCount > beforeFailure }
         voice.emit(.audio(pcm)); _ = session.log
-        try check(played.value == pcm.count, "a failed employee cannot become a voice fallback")
+        try check(played.value == answer.count, "a failed employee cannot become a voice fallback")
         session.tell("A panel correction"); _ = session.log
         voice.emit(.heard("An unidentified person in the room")); _ = session.log
         try await wait("observations") { employee.observationCount >= 3 }
