@@ -70,6 +70,10 @@ public struct BrainSettings {
     /// wrote it, through a text-to-speech stream in the session's voice, and the voice model only
     /// learns it (stand voice fidelity). Off, the voice model says the answer itself, as before.
     public var syntheticsVerbatim = false
+    /// Synthetics mode only, off by default (stand#30): the employee may send one line of its own
+    /// (Floor's `say`), played as written like a verbatim answer, with one `say_done` back.
+    /// `begin` lists it under `accepts`; off, the wire is as before. Only a JSON `true` turns it on.
+    public var syntheticsSay = false
     /// May the brain use the web when the notes do not have the answer? Only the Claude Code brain can.
     public var web = true
     /// A file of MCP servers for the brain, in Claude Code's own format ({"mcpServers": {…}}),
@@ -129,6 +133,8 @@ public struct BrainSettings {
             settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
             if let code = text("syntheticsLanguage"), Hearing.isLanguageCode(code) { settings.syntheticsLanguage = code }
             settings.syntheticsVerbatim = json["syntheticsVerbatim"] as? Bool ?? false
+            // Only a JSON true: a number 1 bridges to Bool, so the type is checked (stand#30).
+            if let flag = json["syntheticsSay"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() { settings.syntheticsSay = flag.boolValue }
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup
@@ -229,7 +235,8 @@ public enum BrainFactory {
             return SyntheticsBrain(command: [NotesSource.expand(settings.syntheticsPython), "-m", "synthetics"],
                                    home: NotesSource.expand(settings.syntheticsHome),
                                    keyFile: NotesSource.expand(settings.syntheticsKeyFile),
-                                   brief: brief ?? Project.brief(root: root))
+                                   brief: brief ?? Project.brief(root: root),
+                                   acceptsSay: settings.syntheticsSay)
         }
         let library = NotesLibrary(root: root, settings: settings)
         let key = Project.setting("ANTHROPIC_API_KEY", root: root)

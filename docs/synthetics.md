@@ -177,6 +177,38 @@ with Stand's key, how long the first sound takes, how close its voice is to the 
 pronounces names. The streamed reply's framing (`data:` lines carrying `step.delta` audio events) is
 taken from the documentation's SDK examples, not from a recorded reply.
 
+### The employee's own line: `say` (opt-in, stand#30)
+
+`brain.json` `"syntheticsSay": true` (off by default; only a JSON `true` turns it on) lets the employee
+say one line it chose itself, for example between unmuting and muting in a call. Stand's `begin` line then
+carries `"accepts":["say"]`; Floor sends `say` only when `begin` listed it. Without the setting the wire
+is as before, and a `say` is an unsupported line that fails the meeting.
+
+```json
+{"v":1,"type":"say","meeting":"M","id":"S","text":"One line, as written."}
+{"v":1,"type":"say_done","id":"S","outcome":"played","played_s":2.41}
+{"v":1,"type":"say_done","id":"S","outcome":"cut","cut_at":1.12,"reason":"room_spoke"}
+{"v":1,"type":"say_done","id":"S","outcome":"failed","reason":"tts: <what failed>"}
+{"v":1,"type":"say_done","id":"S","outcome":"refused","reason":"busy|wrong_meeting|not_ready|empty"}
+```
+
+Every `say` gets exactly one `say_done`. The line is spoken the way an answer is with
+`syntheticsVerbatim` (same speech model and voice, Markdown symbols out, never reworded), whether or not that
+setting is on. The voice model is told the line was said (`prompts/synthetics-said.txt`) and none of its
+own speech plays until the line has been heard. `played` comes when Stand's audio timeline runs out, not
+when the speech stream ends; `played_s` and `cut_at` are seconds of sound. Hush, someone starting to speak
+(or the voice model's interruption), a panel note and the end of the meeting cut it (`hush`,
+`room_spoke`, `note`, `meeting_end`). A `look_it_up` that comes while it plays doesn't start: the call is
+answered at once, quietly, and logged `lookup_dropped_say`. A `say` is refused, never queued, when Stand
+is already sounding something (`busy`), names another meeting (`wrong_meeting`), the session isn't open
+(`not_ready`), or has nothing to say once Markdown is out (`empty`). A `say` without an `id` fails the
+meeting. The run logs `synthetics_say`, then `say`, `say_start` and `say_done` for each line; the
+employee's journal gets its `spoken` observation as for any answer.
+
+`played` is Stand's timeline, not a measurement at a listener: a call adds its own output and network
+delay. What the employee does with `say_done` (how long to wait before muting, how long to wait for it at
+all) is its own.
+
 Without `syntheticsVerbatim` the voice may deliver the employee's response naturally, without adding
 claims or promises. The playback gate checks provenance and lifecycle; it cannot prove semantic fidelity
 inside a permitted turn. Live voice paraphrasing, ASR accuracy and real audio need their own evaluation. Durable promises

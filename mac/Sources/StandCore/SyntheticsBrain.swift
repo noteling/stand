@@ -5,7 +5,7 @@ import CoreFoundation
 /// One Floor attach process per meeting. The employee home remains owned by Synthetics;
 /// Stand only exchanges the versioned line protocol and never opens its databases.
 // Mutable protocol state is confined to queue; callback access has its own lock.
-public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
+public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Sendable {
     private let callbacks = NSLock()
     private var askCallback: (@Sendable (BrainAsk) async -> Bool)?
     private var activityCallback: (@Sendable (String) -> Void)?
@@ -27,6 +27,13 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         get { callbacks.lock(); defer { callbacks.unlock() }; return activityCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; activityCallback = newValue }
     }
+    private var sayCallback: (@Sendable (SayRequest) -> Void)?
+    /// stand#30: a `say` line from the employee; only with `acceptsSay`.
+    public var onSay: (@Sendable (SayRequest) -> Void)? {
+        get { callbacks.lock(); defer { callbacks.unlock() }; return sayCallback }
+        set { callbacks.lock(); defer { callbacks.unlock() }; sayCallback = newValue }
+    }
+    public var meetingID: String { meeting }
     public var summary: String { "Synthetics employee through Floor" }
     public var identity: EmployeeVoiceIdentity? { queue.sync { persona } }
 
@@ -34,6 +41,7 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
     private let queueKey = DispatchSpecificKey<Void>()
     private let command: [String], home: String, keyFile: String, brief: String
     private let startSeconds: Double, answerSeconds: Double
+    private let acceptsSay: Bool
     private let meeting = "stand-" + UUID().uuidString.lowercased()
     private var process: Process?
     private var input: FileHandle?
@@ -53,8 +61,9 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
     }
 
     public init(command: [String], home: String, keyFile: String, brief: String,
-                startSeconds: Double = 90, answerSeconds: Double = 60) {
+                startSeconds: Double = 90, answerSeconds: Double = 60, acceptsSay: Bool = false) {
         self.command = command; self.home = home; self.keyFile = keyFile; self.brief = brief
+        self.acceptsSay = acceptsSay
         self.startSeconds = startSeconds; self.answerSeconds = answerSeconds
         queue.setSpecific(key: queueKey, value: ())
     }
@@ -114,7 +123,10 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         process = child
         do {
             try child.run()
-            send(["type": "begin", "meeting": meeting, "goal": brief])
+            // stand#30: `accepts` only with the setting, so the line is byte for byte as before without it.
+            var begin: [String: Any] = ["type": "begin", "meeting": meeting, "goal": brief]
+            if acceptsSay { begin["accepts"] = ["say"] }
+            send(begin)
             queue.asyncAfter(deadline: .now() + startSeconds) { [weak self] in
                 guard let self, self.persona == nil, !self.stopped else { return }
                 self.fail("The employee was not ready in time. Ordinary work may still be yielding.")
@@ -156,6 +168,14 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                 self.cancel("The response was cancelled.")
             }
         })
+    }
+
+    /// stand#30: the one `say_done` for a `say`.
+    public func sayDone(_ id: String, _ outcome: SayOutcome) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.send(outcome.line(id: id))
+        }
     }
 
     public func giveUp() { queue.async { self.cancel("The response was cancelled.") } }
@@ -245,6 +265,13 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                 // stand#9: final for the meeting; Stand decides what it means (nothing without a
                 // sheet). Never ends the meeting, not even when it names another meeting or none.
                 onSheetWithdrawn?(line["meeting"] as? String == meeting)
+            case "say" where acceptsSay:
+                // stand#30: exactly one say_done per say. Without an id there is nothing to answer: fail closed.
+                guard persona != nil, let id = line["id"] as? String, !id.isEmpty else {
+                    fail("The employee sent an invalid say line."); return
+                }
+                let request = SayRequest(meeting: line["meeting"] as? String ?? "", id: id, text: line["text"] as? String ?? "")
+                if let onSay { onSay(request) } else { send(SayOutcome.refused("not_ready").line(id: id)) }
             case "ended": fail("The employee meeting ended.")
             case "error": fail("Employee meeting refused: \(line["message"] as? String ?? "unknown error")")
             default: fail("The employee sent an unsupported protocol line.")
