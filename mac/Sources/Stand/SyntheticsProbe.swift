@@ -1884,8 +1884,11 @@ enum SyntheticsProbe {
             voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
             try await wait("answer") { voice.responseCount > 0 }
             voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(second)); _ = s.log
-            report("S10 look-up during a say", speaker.stream?.cancelled == false && played.value == second.count && dones(employee, "k").isEmpty,
-                   "cancelled \(String(describing: speaker.stream?.cancelled)), played \(played.value)")
+            let dropped = s.log.contains { $0.type == "lookup_dropped_say" }
+            let asked = employee.questions.filter { $0.purpose == nil }.count
+            report("S10 look-up during a say", speaker.stream?.cancelled == false && played.value == second.count && dones(employee, "k").isEmpty
+                   && dropped && asked == 0,
+                   "cancelled \(String(describing: speaker.stream?.cancelled)), played \(played.value), dropped \(dropped), employee asked \(asked)")
         } catch { report("S10 look-up during a say", false, "\(error)") }
 
         // S11. Setting off: the session takes no `say`; nothing is spoken, nothing changes.

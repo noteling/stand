@@ -133,6 +133,8 @@ public struct BrainSettings {
             settings.syntheticsSheet = json["syntheticsSheet"] as? Bool ?? false
             if let code = text("syntheticsLanguage"), Hearing.isLanguageCode(code) { settings.syntheticsLanguage = code }
             settings.syntheticsVerbatim = json["syntheticsVerbatim"] as? Bool ?? false
+            // Only a JSON true: a number 1 bridges to Bool, so the type is checked (stand#30).
+            if let flag = json["syntheticsSay"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() { settings.syntheticsSay = flag.boolValue }
             settings.web = json["web"] as? Bool ?? settings.web
             settings.mcpConfig = text("mcpConfig") ?? ""
             settings.claudeCodeSetup = json["claudeCodeSetup"] as? Bool ?? settings.claudeCodeSetup
@@ -233,7 +235,8 @@ public enum BrainFactory {
             return SyntheticsBrain(command: [NotesSource.expand(settings.syntheticsPython), "-m", "synthetics"],
                                    home: NotesSource.expand(settings.syntheticsHome),
                                    keyFile: NotesSource.expand(settings.syntheticsKeyFile),
-                                   brief: brief ?? Project.brief(root: root))
+                                   brief: brief ?? Project.brief(root: root),
+                                   acceptsSay: settings.syntheticsSay)
         }
         let library = NotesLibrary(root: root, settings: settings)
         let key = Project.setting("ANTHROPIC_API_KEY", root: root)
