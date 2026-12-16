@@ -13,6 +13,7 @@ let package = Package(
         .executableTarget(name: "Stand", dependencies: ["StandCore", "StandAvatar"], path: "Sources/Stand"),
         .executableTarget(name: "StandCamera", dependencies: ["StandAvatar"], path: "Sources/StandCamera"),
         // Deterministic checks use the same CLT-only toolchain as the app (no XCTest dependency).
+        .executableTarget(name: "LaunchChecks", dependencies: ["StandCore"], path: "Checks/LaunchChecks"),
         .executableTarget(name: "AvatarChecks", dependencies: ["StandAvatar", "StandCore"], path: "Checks/AvatarChecks"),
     ]
 )
