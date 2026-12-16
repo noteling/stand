@@ -1798,10 +1798,10 @@ enum SyntheticsProbe {
         } catch { report("S3 played", false, "\(error)") }
 
         // S4-S7. Hush, someone speaking, a note and the end each cut it: one `cut` with its reason.
-        for (stop, reason) in [("hush", "hush"), ("room", "room_spoke"), ("note", "note"), ("finish", "meeting_end")] {
+        for (stop, reason) in [("hush", "hush"), ("room", "room_spoke"), ("interrupted", "room_spoke"), ("note", "note"), ("finish", "meeting_end")] {
           do {
             let employee = ProbeEmployee(), speaker = ProbeSpeaker()
-            let (s, _, played, scratch, flushed) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            let (s, voice, played, scratch, flushed) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
             defer { try? FileManager.default.removeItem(at: scratch) }
             employee.say("c", line)
             try await wait("speech asked") { speaker.requests.count == 1 }
@@ -1814,6 +1814,7 @@ enum SyntheticsProbe {
                 for i in 0..<8000 { var sample = Int16(i % 32 < 16 ? 8000 : -8000); withUnsafeBytes(of: &sample) { loud.append(contentsOf: $0) } }
                 s.hear(loud)
             case "note": s.tell("Stop there")
+            case "interrupted": voice.emit(.interrupted)
             default: s.closeAndWait(reason: "fixture finished")
             }
             _ = s.log
@@ -1951,6 +1952,21 @@ for raw in sys.stdin:
                       && (done["v"] as? Int) == 1, "say on: one say_done line")
             _ = await brain.end()
             print("PASS say protocol: accepts, say to the session, say_done on the wire")
+        }
+        // On, but no session has taken it yet: refused not_ready at once, and the meeting goes on.
+        do {
+            try? FileManager.default.removeItem(at: out)
+            let brain = SyntheticsBrain(command: [python, script.path, out.path], home: directory.path, keyFile: "fixture-key-path",
+                                         brief: "fixture", startSeconds: 2, answerSeconds: 1, acceptsSay: true)
+            let ended = Counter()
+            brain.onMeetingEnded = { _ in ended.add(1) }
+            _ = await brain.start()
+            try await wait("say_done written") { lines().contains { $0["type"] as? String == "say_done" } }
+            let done = lines().first { $0["type"] as? String == "say_done" } ?? [:]
+            try check(done["id"] as? String == "S1" && done["outcome"] as? String == "refused" && done["reason"] as? String == "not_ready"
+                      && ended.value == 0, "say before the session takes it: refused not_ready, meeting goes on")
+            _ = await brain.end()
+            print("PASS say protocol: a say before the session takes it is refused not_ready")
         }
         // Off: begin as before (no accepts), and a say line still fails the meeting.
         do {

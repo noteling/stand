@@ -56,7 +56,8 @@ public enum SayOutcome: Sendable, Equatable {
 
     /// The `say_done` line, without `v` (the connection adds it).
     public func line(id: String) -> [String: Any] {
-        func seconds(_ value: Double) -> Double { (max(0, value) * 100).rounded() / 100 }
+        // Two decimals, written as such: a Double 2.41 serializes as 2.4100000000000001.
+        func seconds(_ value: Double) -> NSDecimalNumber { NSDecimalNumber(string: String(format: "%.2f", max(0, value))) }
         var line: [String: Any] = ["type": "say_done", "id": id]
         switch self {
         case .played(let played): line["outcome"] = "played"; line["played_s"] = seconds(played)
