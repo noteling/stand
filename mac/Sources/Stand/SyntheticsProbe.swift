@@ -32,6 +32,7 @@ enum SyntheticsProbe {
         do { try await sheetChecks(root: root) } catch { print(error); sheetFailure = error }
         do { try await hearingChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await verbatimChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        do { try await sayChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await supersedeChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await overtakenChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
         do { try await pauseChecks(root: root) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
@@ -40,7 +41,10 @@ enum SyntheticsProbe {
         func option(_ key: String) -> String? {
             arguments.firstIndex(of: key).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         }
-        if let python = option("--fixture-python") { try await protocolChecks(python: python) }
+        if let python = option("--fixture-python") {
+            try await protocolChecks(python: python)
+            do { try await sayProtocolChecks(python: python) } catch { print(error); if sheetFailure == nil { sheetFailure = error } }
+        }
         if let sheetFailure { throw sheetFailure }
         if let python = option("--floor-python"), let home = option("--floor-home"), let key = option("--floor-key") {
             if arguments.contains("--expect-refused") {
@@ -1702,6 +1706,271 @@ enum SyntheticsProbe {
         try check(failed.isEmpty, "verbatim (failed: \(failed.joined(separator: ", ")))")
     }
 
+    // stand#30: the employee's own line (Floor's `say`), opt-in `syntheticsSay`, with exactly one `say_done`.
+    private static func sayChecks(root: URL) async throws {
+        var failed: [String] = []
+        func report(_ name: String, _ ok: Bool, _ detail: String) {
+            print("\(ok ? "PASS" : "FAIL") say \(name): \(detail)")
+            if !ok { failed.append(name) }
+        }
+        func json(_ object: Any) -> String {
+            String(decoding: (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        }
+        // S1. The setting: off by default, on only for a JSON true.
+        func load(_ text: String?) throws -> Bool {
+            let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("stand-say-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if let text { try Data(text.utf8).write(to: dir.appendingPathComponent("brain.json")) }
+            return BrainSettings.load(root: dir).syntheticsSay
+        }
+        let values = try [load(nil), load("{\"syntheticsVerbatim\": true}"), load("{\"syntheticsSay\": true}"),
+                          load("{\"syntheticsSay\": false}"), load("{\"syntheticsSay\": \"yes\"}"), load("{\"syntheticsSay\": 1}")]
+        report("S1 setting", values == [false, false, true, false, false, false], "read \(values)")
+
+        // S2. The say_done lines, key for key.
+        let lines = [SayOutcome.played(seconds: 2.4127).line(id: "S"), SayOutcome.cut(at: 1.1249, reason: "room_spoke").line(id: "S"),
+                     SayOutcome.failed(reason: "tts: HTTP 404", cutAt: nil).line(id: "S"),
+                     SayOutcome.failed(reason: "tts: dropped", cutAt: 0.5).line(id: "S"), SayOutcome.refused("busy").line(id: "S")].map(json)
+        let expected = [#"{"id":"S","outcome":"played","played_s":2.41,"type":"say_done"}"#,
+                        #"{"cut_at":1.12,"id":"S","outcome":"cut","reason":"room_spoke","type":"say_done"}"#,
+                        #"{"id":"S","outcome":"failed","reason":"tts: HTTP 404","type":"say_done"}"#,
+                        #"{"cut_at":0.5,"id":"S","outcome":"failed","reason":"tts: dropped","type":"say_done"}"#,
+                        #"{"id":"S","outcome":"refused","reason":"busy","type":"say_done"}"#]
+        report("S2 say_done lines", lines == expected, lines.joined(separator: " "))
+
+        func session(employee: ProbeEmployee?, settingsJSON: String?, speaker: ProbeSpeaker)
+            async throws -> (StandSession, ProbeVoice, Counter, URL, Counter) {
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("stand-say-" + UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: true)
+            for dir in ["identity", "prompts", "talks"] {
+                try manager.createSymbolicLink(at: scratch.appendingPathComponent(dir), withDestinationURL: Project.file(dir, root: root))
+            }
+            if let settingsJSON { try Data(settingsJSON.utf8).write(to: scratch.appendingPathComponent("brain.json")) }
+            let voice = ProbeVoice(), played = Counter()
+            var settings = StandSession.Settings()
+            settings.talk = ""; settings.brief = "Introduce yourself and discuss the team."
+            settings.hasPrompter = false; settings.hasWatch = false; settings.hasEar = false
+            settings.shortestRemark = 0; settings.shortestReplyToNote = 0; settings.lookUpPatience = 0.01
+            let session = StandSession(root: scratch, label: "say-check", settings: settings,
+                                       brainFactory: { employee }, voiceFactory: { callback in voice.callback = callback; return voice },
+                                       voiceKey: { "fixture-no-provider-call" }, speaker: { speaker })
+            let flushed = Counter()
+            session.onSpeech = { played.add($0.count) }
+            session.onFlush = { flushed.add(1) }
+            try await session.open()
+            return (session, voice, played, scratch, flushed)
+        }
+        let onJSON = "{\"syntheticsSay\": true}"
+        let line = "I'll unmute, say this, and mute again."
+        let second = Data(count: 48_000) // one second of 24 kHz 16-bit mono
+        func dones(_ e: ProbeEmployee, _ id: String) -> [SayOutcome] { e.sayDones.filter { $0.id == id }.map(\.outcome) }
+        func types(_ s: StandSession) -> [String] { s.log.map(\.type) }
+
+        // S3. Played: as written to speech, the voice told SILENT, its own turns withheld, and `played` only at the end of the timeline.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            employee.say("s1", line)
+            try await wait("speech asked") { speaker.requests.count == 1 }
+            let told = voice.informs.contains { $0.contains(line) }
+            speaker.send(second); _ = s.log
+            voice.emit(.said("Let me add something.")); voice.emit(.audio(second)); voice.emit(.turnComplete); _ = s.log
+            let withheld = played.value == second.count
+            speaker.end(); _ = s.log
+            let endedAt = Date()
+            let early = dones(employee, "s1")
+            try await wait("played") { !dones(employee, "s1").isEmpty }
+            let waited = Date().timeIntervalSince(endedAt)
+            let outcome = dones(employee, "s1")
+            var seconds = -1.0
+            if case .played(let s)? = outcome.first { seconds = s }
+            report("S3 played", speaker.requests.first.map { Array($0.text.utf8) } == Array(line.utf8) && speaker.requests.first?.voice == s.voice
+                   && told && withheld && early.isEmpty && outcome.count == 1 && abs(seconds - 1.0) < 0.05 && waited > 0.8,
+                   "told \(told), withheld \(withheld), early \(early), outcome \(outcome), waited \(String(format: "%.2f", waited)) s")
+            let t = types(s)
+            report("S3b logged", t.contains("say") && t.contains("say_start") && t.contains("say_done"), "\(t.filter { $0.hasPrefix("say") })")
+            report("S3c employee told spoken once, played", employee.spokenObservations.filter { $0.text == line }.map(\.played) == [true], "")
+            try await Task.sleep(nanoseconds: 200_000_000)
+            report("S3d exactly one say_done", dones(employee, "s1").count == 1, "\(dones(employee, "s1"))")
+        } catch { report("S3 played", false, "\(error)") }
+
+        // S4-S7. Hush, someone speaking, a note and the end each cut it: one `cut` with its reason.
+        for (stop, reason) in [("hush", "hush"), ("room", "room_spoke"), ("note", "note"), ("finish", "meeting_end")] {
+          do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, _, played, scratch, flushed) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            employee.say("c", line)
+            try await wait("speech asked") { speaker.requests.count == 1 }
+            speaker.send(Data(count: 480_000)); _ = s.log // ten seconds: still playing when it is cut
+            let flushesBefore = flushed.value
+            switch stop {
+            case "hush": s.hush()
+            case "room":
+                var loud = Data()
+                for i in 0..<8000 { var sample = Int16(i % 32 < 16 ? 8000 : -8000); withUnsafeBytes(of: &sample) { loud.append(contentsOf: $0) } }
+                s.hear(loud)
+            case "note": s.tell("Stop there")
+            default: s.closeAndWait(reason: "fixture finished")
+            }
+            _ = s.log
+            if stop == "finish" { try? await Task.sleep(nanoseconds: 100_000_000) }
+            speaker.send(second); speaker.end(); _ = s.log
+            let outcome = dones(employee, "c")
+            var cutReason = "-", cutAt = -1.0
+            if case .cut(let at, let why)? = outcome.first { cutReason = why; cutAt = at }
+            report("S4 \(stop) cuts it", outcome.count == 1 && cutReason == reason && cutAt >= 0 && cutAt < 5
+                   && speaker.stream?.cancelled == true && played.value == 480_000 && (stop == "finish" || flushed.value > flushesBefore),
+                   "outcome \(outcome), late audio \(played.value - 480_000)")
+            if stop != "finish" { s.closeAndWait(reason: "fixture finished") }
+          } catch { report("S4 \(stop) cuts it", false, "\(error)") }
+        }
+
+        // S8. Speech fails before any sound: `failed`, nothing plays.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, _, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            employee.say("f", line)
+            try await wait("speech asked") { speaker.requests.count == 1 }
+            speaker.end("HTTP 404: model not found"); _ = s.log
+            try await wait("say_done") { !dones(employee, "f").isEmpty }
+            report("S8 failure", played.value == 0 && dones(employee, "f") == [.failed(reason: "tts: HTTP 404: model not found", cutAt: nil)],
+                   "\(dones(employee, "f"))")
+        } catch { report("S8 failure", false, "\(error)") }
+
+        // S9. Refusals, never queued: busy (a say playing; the voice model sounding), wrong meeting, empty, not ready.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, voice, _, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            employee.say("w", line, meeting: "stand-another-meeting")
+            employee.say("e", "** **")
+            try await wait("refusals") { dones(employee, "w").count + dones(employee, "e").count == 2 }
+            employee.say("a", line)
+            try await wait("speech asked") { speaker.requests.count == 1 }
+            speaker.send(second); _ = s.log
+            employee.say("b", "A second line.")
+            try await wait("busy") { !dones(employee, "b").isEmpty }
+            let firstStill = speaker.stream?.cancelled == false && dones(employee, "a").isEmpty
+            speaker.end()
+            try await wait("first played") { !dones(employee, "a").isEmpty }
+            // The voice model's own permitted answer is sounding: busy too.
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { voice.responseCount > 0 }
+            voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(Data(count: 480_000))); _ = s.log
+            employee.say("v", line)
+            try await wait("busy while the voice speaks") { !dones(employee, "v").isEmpty }
+            s.closeAndWait(reason: "fixture finished")
+            employee.say("n", line)
+            try await wait("not ready") { !dones(employee, "n").isEmpty }
+            report("S9 refusals", dones(employee, "w") == [.refused("wrong_meeting")] && dones(employee, "e") == [.refused("empty")]
+                   && dones(employee, "b") == [.refused("busy")] && firstStill && dones(employee, "v") == [.refused("busy")]
+                   && dones(employee, "n") == [.refused("not_ready")] && speaker.requests.count == 1,
+                   "w \(dones(employee, "w")), e \(dones(employee, "e")), b \(dones(employee, "b")), first kept \(firstStill), v \(dones(employee, "v")), n \(dones(employee, "n")), speech asked \(speaker.requests.count)")
+        } catch { report("S9 refusals", false, "\(error)") }
+
+        // S10. A look-up while the line plays doesn't cut it, and its answer doesn't sound over it.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, voice, played, scratch, _) = try await session(employee: employee, settingsJSON: onJSON, speaker: speaker)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            employee.say("k", line)
+            try await wait("speech asked") { speaker.requests.count == 1 }
+            speaker.send(second); _ = s.log
+            voice.emit(.lookUp(id: "q", question: "Introduce yourself"))
+            try await wait("answer") { voice.responseCount > 0 }
+            voice.emit(.said("I am Aster, the engineer.")); voice.emit(.audio(second)); _ = s.log
+            report("S10 look-up during a say", speaker.stream?.cancelled == false && played.value == second.count && dones(employee, "k").isEmpty,
+                   "cancelled \(String(describing: speaker.stream?.cancelled)), played \(played.value)")
+        } catch { report("S10 look-up during a say", false, "\(error)") }
+
+        // S11. Setting off: the session takes no `say`; nothing is spoken, nothing changes.
+        do {
+            let employee = ProbeEmployee(), speaker = ProbeSpeaker()
+            let (s, _, _, scratch, _) = try await session(employee: employee, settingsJSON: nil, speaker: speaker)
+            defer { s.closeAndWait(reason: "fixture finished"); try? FileManager.default.removeItem(at: scratch) }
+            report("S11 setting off", employee.onSay == nil && !types(s).contains { $0.hasPrefix("say") }, "onSay set \(employee.onSay != nil)")
+        } catch { report("S11 setting off", false, "\(error)") }
+
+        try check(failed.isEmpty, "say (failed: \(failed.joined(separator: ", ")))")
+    }
+
+    // stand#30: the wire itself, against a fixture Floor: `accepts` only with the setting, `say` reaches the
+    // session only then (otherwise it still fails the meeting), and `say_done` goes out as one line.
+    private static func sayProtocolChecks(python: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("stand-say-protocol-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("floor.py"), out = directory.appendingPathComponent("lines.jsonl")
+        try #"""
+import json,sys
+out=open(sys.argv[1],"a")
+def emit(**item):
+    print(json.dumps(dict(v=1,**item)),flush=True)
+first=json.loads(sys.stdin.readline())
+out.write(json.dumps(first)+"\n"); out.flush()
+emit(type="ready",name="Aster",persona="You are Aster.",aliases=[])
+emit(type="say",meeting=first["meeting"],id="S1",text="One line, as written.")
+for raw in sys.stdin:
+    line=json.loads(raw)
+    out.write(json.dumps(line)+"\n"); out.flush()
+    if line["type"]=="end":
+        emit(type="ended"); break
+"""#.write(to: script, atomically: true, encoding: .utf8)
+        func lines() -> [[String: Any]] {
+            ((try? String(contentsOf: out, encoding: .utf8)) ?? "").split(separator: "\n")
+                .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        }
+        // On: begin lists `say`; the line reaches onSay; say_done is one line.
+        do {
+            try? FileManager.default.removeItem(at: out)
+            let brain = SyntheticsBrain(command: [python, script.path, out.path], home: directory.path, keyFile: "fixture-key-path",
+                                         brief: "fixture", startSeconds: 2, answerSeconds: 1, acceptsSay: true)
+            let got = Counter(), ended = Counter()
+            let seen = SayBox()
+            brain.onSay = { request in seen.set(request); got.add(1) }
+            brain.onMeetingEnded = { _ in ended.add(1) }
+            let problem = await brain.start()
+            try check(problem == nil, "say on: startup \(problem ?? "")")
+            try await wait("say reaches onSay") { got.value == 1 }
+            brain.sayDone("S1", .played(seconds: 1.5))
+            try await wait("say_done written") { lines().contains { $0["type"] as? String == "say_done" } }
+            let begin = lines().first ?? [:]
+            let done = lines().first { $0["type"] as? String == "say_done" } ?? [:]
+            try check((begin["accepts"] as? [String]) == ["say"], "say on: begin carries accepts [say]")
+            try check(seen.value == SayRequest(meeting: brain.meetingID, id: "S1", text: "One line, as written.") && ended.value == 0,
+                      "say on: the say line reaches the session, the meeting goes on")
+            try check(done["id"] as? String == "S1" && done["outcome"] as? String == "played" && (done["played_s"] as? Double) == 1.5
+                      && (done["v"] as? Int) == 1, "say on: one say_done line")
+            _ = await brain.end()
+            print("PASS say protocol: accepts, say to the session, say_done on the wire")
+        }
+        // Off: begin as before (no accepts), and a say line still fails the meeting.
+        do {
+            try? FileManager.default.removeItem(at: out)
+            let brain = SyntheticsBrain(command: [python, script.path, out.path], home: directory.path, keyFile: "fixture-key-path",
+                                         brief: "fixture", startSeconds: 2, answerSeconds: 1)
+            let ended = Counter()
+            brain.onMeetingEnded = { _ in ended.add(1) }
+            _ = await brain.start()
+            try await wait("unexpected say fails the meeting") { ended.value == 1 }
+            let begin = lines().first ?? [:]
+            try check(begin["accepts"] == nil && Set(begin.keys) == ["v", "type", "meeting", "goal"], "say off: begin unchanged, keys \(begin.keys.sorted())")
+            _ = await brain.end()
+            print("PASS say protocol off: begin unchanged, an unexpected say still fails the meeting")
+        }
+    }
+
+    private final class SayBox: @unchecked Sendable {
+        private let lock = NSLock(); private var request: SayRequest?
+        var value: SayRequest? { lock.lock(); defer { lock.unlock() }; return request }
+        func set(_ r: SayRequest) { lock.lock(); defer { lock.unlock() }; request = r }
+    }
+
     private static func floorChecks(python: String, home: String, key: String, expectedMemory: String?) async throws {
         let brain = SyntheticsBrain(command: [python, "-m", "synthetics"], home: home, keyFile: key,
                                      brief: "Introduce yourself and discuss the team.")
@@ -1886,7 +2155,17 @@ for raw in sys.stdin:
         func add(_ value: Int) { lock.lock(); defer { lock.unlock() }; count += value }
     }
 
-    private final class ProbeEmployee: EmployeeBrain {
+    private final class ProbeEmployee: EmployeeBrain, EmployeeSaying {
+        // stand#30: what Floor's `say` would bring, and every `say_done` sent back.
+        let meetingID = "stand-fixture-meeting"
+        var onSay: (@Sendable (SayRequest) -> Void)?
+        private var done: [(id: String, outcome: SayOutcome)] = []
+        var sayDones: [(id: String, outcome: SayOutcome)] { lock.lock(); defer { lock.unlock() }; return done }
+        func sayDone(_ id: String, _ outcome: SayOutcome) { lock.lock(); defer { lock.unlock() }; done.append((id, outcome)) }
+        /// Floor sends a `say` for this meeting, or the one named.
+        func say(_ id: String, _ text: String, meeting: String? = nil) {
+            onSay?(SayRequest(meeting: meeting ?? meetingID, id: id, text: text))
+        }
         var onAsk: (@Sendable (BrainAsk) async -> Bool)?
         var onActivity: (@Sendable (String) -> Void)?
         var onMeetingEnded: (@Sendable (String) -> Void)?

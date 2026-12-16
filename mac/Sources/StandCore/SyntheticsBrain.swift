@@ -5,7 +5,7 @@ import CoreFoundation
 /// One Floor attach process per meeting. The employee home remains owned by Synthetics;
 /// Stand only exchanges the versioned line protocol and never opens its databases.
 // Mutable protocol state is confined to queue; callback access has its own lock.
-public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
+public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Sendable {
     private let callbacks = NSLock()
     private var askCallback: (@Sendable (BrainAsk) async -> Bool)?
     private var activityCallback: (@Sendable (String) -> Void)?
@@ -27,6 +27,13 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
         get { callbacks.lock(); defer { callbacks.unlock() }; return activityCallback }
         set { callbacks.lock(); defer { callbacks.unlock() }; activityCallback = newValue }
     }
+    private var sayCallback: (@Sendable (SayRequest) -> Void)?
+    /// stand#30: a `say` line from the employee; only with `acceptsSay`.
+    public var onSay: (@Sendable (SayRequest) -> Void)? {
+        get { callbacks.lock(); defer { callbacks.unlock() }; return sayCallback }
+        set { callbacks.lock(); defer { callbacks.unlock() }; sayCallback = newValue }
+    }
+    public var meetingID: String { meeting }
     public var summary: String { "Synthetics employee through Floor" }
     public var identity: EmployeeVoiceIdentity? { queue.sync { persona } }
 
@@ -34,6 +41,7 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
     private let queueKey = DispatchSpecificKey<Void>()
     private let command: [String], home: String, keyFile: String, brief: String
     private let startSeconds: Double, answerSeconds: Double
+    private let acceptsSay: Bool
     private let meeting = "stand-" + UUID().uuidString.lowercased()
     private var process: Process?
     private var input: FileHandle?
@@ -53,8 +61,9 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
     }
 
     public init(command: [String], home: String, keyFile: String, brief: String,
-                startSeconds: Double = 90, answerSeconds: Double = 60) {
+                startSeconds: Double = 90, answerSeconds: Double = 60, acceptsSay: Bool = false) {
         self.command = command; self.home = home; self.keyFile = keyFile; self.brief = brief
+        self.acceptsSay = acceptsSay
         self.startSeconds = startSeconds; self.answerSeconds = answerSeconds
         queue.setSpecific(key: queueKey, value: ())
     }
@@ -156,6 +165,11 @@ public final class SyntheticsBrain: EmployeeBrain, @unchecked Sendable {
                 self.cancel("The response was cancelled.")
             }
         })
+    }
+
+    /// stand#30: the one `say_done` for a `say`.
+    public func sayDone(_ id: String, _ outcome: SayOutcome) {
+        // stand#30 fail-first stub
     }
 
     public func giveUp() { queue.async { self.cancel("The response was cancelled.") } }
