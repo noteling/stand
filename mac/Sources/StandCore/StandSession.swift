@@ -345,8 +345,16 @@ public final class StandSession {
         let generation: Int, text: String, answeredAt: Double
         var stream: VerbatimStream?
         var audioQueued = false, ended = false
+        /// stand#30: the employee's own line (Floor's `say`), answered with exactly one `say_done`.
+        var sayID: String?
+        var firstSoundAt: Double?
     }
     private var verbatim: VerbatimTurn?
+    /// `syntheticsVerbatim`: look-up answers are spoken as written. Apart from the speaker, which `say` uses too.
+    private var answersVerbatim = false
+    /// `syntheticsSay` (stand#30): where `say_done` goes, and what the voice model is told of a line said.
+    private var sayer: EmployeeSaying?
+    private var saidText = ""
     private var verbatimGeneration = 0
     public static let sheetLimit = 1500
     /// The employee's sheet as written, or nil: NONE, empty or too long means no sheet.
@@ -797,6 +805,9 @@ public final class StandSession {
         }
         // The answer played as written, employee mode only (`syntheticsVerbatim`, off by default).
         let verbatimOn = employeeIdentity != nil && brainSettings.syntheticsVerbatim
+        // The employee's own line, as written (stand#30, `syntheticsSay`, off by default).
+        let sayOn = employeeIdentity != nil && brainSettings.syntheticsSay
+        let said = sayOn ? try Project.read("prompts/synthetics-said.txt", root: root) : ""
         let instructions = try Project.instructions(root: root, talk: settings.talk, brief: settings.brief, canLookUp: brain != nil,
                                                     notesOutline: outline, canAskHuman: settings.canAskHuman, screen: screen != nil,
                                                     identity: employeeIdentity, sheet: sheet,
@@ -915,10 +926,19 @@ public final class StandSession {
                 record("synthetics_language", detail: "\(hearing.languageCodes[0]) (\(Hearing.languageName(hearing.languageCodes[0]))); listening for: "
                        + hearing.vocabulary.joined(separator: ", "))
             }
-            if verbatimOn {
+            if verbatimOn || sayOn {
                 speaker = speakerFactory?() ?? GeminiSpeech()
                 speakerKey = key
+            }
+            if verbatimOn {
+                answersVerbatim = true
                 record("synthetics_verbatim", detail: "the employee's answers are played as written: \(GeminiSpeech.model), voice \(voice)")
+            }
+            if sayOn, let sayer = brain as? EmployeeSaying {
+                self.sayer = sayer
+                saidText = said
+                sayer.onSay = { [weak self] request in self?.queue.async { self?.say(request) } }
+                record("synthetics_say", detail: "the employee may say a line of its own, played as written: \(GeminiSpeech.model), voice \(voice)")
             }
             if let prompterProblem { record("brain_problem", detail: "the prompter: \(prompterProblem)") }
             if let watchProblem { record("brain_problem", detail: "the watch: \(watchProblem)") }
@@ -1636,7 +1656,7 @@ public final class StandSession {
                     if at < playUntil { self.ear?.warm() }
                 case .started(_, let leadIn):
                     self.utterancesOpened += 1
-                    if self.employeeMode { self.stopVerbatim(at: t, why: "someone spoke") }
+                    if self.employeeMode { self.stopVerbatim(at: t, why: "someone spoke", cause: "room_spoke") }
                     self.earNext = nil
                     self.callOpenSince = nil
                     send()
@@ -1825,7 +1845,7 @@ public final class StandSession {
             if employeeMode {
                 // The cause is kept at revoke time (stand#18): only room speech earns the answer's call a re-ask prompt.
                 if let id = employeeGate.requestedID, lookUps[id] != nil { lookUps[id]?.overtakenByRoom = true }
-                revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity)
+                revokeEmployeeSpeech(keepingVerbatim: settings.marksActivity, cause: "room_spoke")
                 roomUnanswered = true
             }
             roomSpeaking = true
@@ -1841,7 +1861,7 @@ public final class StandSession {
             guard self.isOpen, !self.isClosed else { return }
             self.hushed = true
             if self.employeeMode {
-                self.revokeEmployeeSpeech()
+                self.revokeEmployeeSpeech(cause: "hush")
                 // A question still waiting is not sent: the room asked for quiet (stand#18).
                 for (id, lookUp) in self.lookUps where lookUp.waiting {
                     self.lookUps[id] = nil
@@ -1870,7 +1890,7 @@ public final class StandSession {
             self.notesPassed += 1
             self.record("told", detail: note)
             (self.brain as? EmployeeBrain)?.observe(.note(note))
-            if self.employeeMode { self.revokeEmployeeSpeech() }
+            if self.employeeMode { self.revokeEmployeeSpeech(cause: "note") }
             self.onUpdate?(.told(note))
             self.notesWaiting.append((note, self.now, .human))
             self.landNotes()
@@ -1908,7 +1928,7 @@ public final class StandSession {
             // Words in reply to a note wait with their sound, until it is known to be speech.
             if held != nil, !text.isEmpty { held?.text += text } else { addTranscript(.stand, text) }
         case .interrupted:
-            if employeeMode { revokeEmployeeSpeech() }
+            if employeeMode { revokeEmployeeSpeech(cause: "room_spoke") }
             employeeAudioThisTurn = false
             turnOpenSince = nil
             interrupted()
@@ -2044,6 +2064,13 @@ public final class StandSession {
     private func lookUp(id: String, question: String) {
         // Every call, logged as it arrives and before anything can turn it away (stand#18).
         record("lookup_call", detail: "\(id): \(question)")
+        // stand#30: while the employee's own line holds the output, no look-up starts. The call is
+        // answered at once, quietly, and the line plays on; the room can ask again after it.
+        if employeeMode, verbatim?.sayID != nil {
+            live?.respond(lookUp: id, answer: Self.noEmployeeResponse, quietly: true)
+            record("lookup_dropped_say", detail: "\(question.count) characters")
+            return
+        }
         var waits = false
         if employeeMode {
             roomUnanswered = false
@@ -2188,7 +2215,7 @@ public final class StandSession {
         let t = now
         record("lookup_answer", detail: String(format: "%.1f s: %@%@", t - asked, answer, note.map { " (\($0))" } ?? ""))
         onUpdate?(.lookedUp(answer, seconds: t - asked))
-        if employeeMode, speaker != nil {
+        if employeeMode, answersVerbatim {
             // `syntheticsVerbatim`: the voice model learns the answer and says nothing; the room hears it
             // as the employee wrote it. The permit is spent here, so no turn of the voice model's plays.
             employeeGate.revoke()
@@ -3253,8 +3280,9 @@ public final class StandSession {
         record("from_sheet", detail: detail)
     }
 
-    private func revokeEmployeeSpeech(keepingVerbatim: Bool = false) {
-        if !keepingVerbatim { stopVerbatim(at: now, why: "revoked") }
+    /// `cause` is what a `say` that this stops reports (stand#30): hush, room_spoke, note or meeting_end.
+    private func revokeEmployeeSpeech(keepingVerbatim: Bool = false, cause: String = "revoked") {
+        if !keepingVerbatim { stopVerbatim(at: now, why: "revoked", cause: cause) }
         // An ended turn whose audio still plays, then the turn being generated (both can be
         // queued at once): each reaches the employee as cut, and a sheet one is logged cut off.
         let t = now
@@ -3273,9 +3301,45 @@ public final class StandSession {
         employeeGate.revoke()
     }
 
-    // MARK: The answer played as written (`syntheticsVerbatim`)
+    // MARK: The answer played as written (`syntheticsVerbatim`), and the employee's own line (`say`, stand#30)
 
-    private func speakVerbatim(_ answer: String, answeredAt: Double) {
+    /// Floor's `say`: one line the employee chose to say. Never queued: it plays now or is refused,
+    /// and either way exactly one `say_done` goes back.
+    private func say(_ request: SayRequest) {
+        guard let sayer else { return }
+        func refuse(_ reason: String) {
+            record("say_done", detail: "refused \(reason): \(request.id)")
+            sayer.sayDone(request.id, .refused(reason))
+        }
+        guard isOpen, !isClosed, speaker != nil else { refuse("not_ready"); return }
+        guard request.meeting == sayer.meetingID else { refuse("wrong_meeting"); return }
+        let text = Verbatim.spoken(request.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { refuse("empty"); return }
+        // Already sounding: a line or an answer of the employee's, or the voice model's own speech.
+        guard verbatim == nil, playUntil <= now else { refuse("busy"); return }
+        record("say", detail: text)
+        // The voice model's own turns are withheld while it plays (`employeeMayPlay`); it is told the
+        // line was said, so it doesn't say it again.
+        revokeEmployeeSpeech(keepingVerbatim: true)
+        live?.inform(saidText.replacingOccurrences(of: "{line}", with: text.replacingOccurrences(of: "\"", with: "'")))
+        speakVerbatim(text, answeredAt: now, sayID: request.id)
+    }
+
+    /// The one `say_done` for a line, logged with it.
+    private func sayEnded(_ turn: VerbatimTurn, _ outcome: SayOutcome) {
+        guard let id = turn.sayID else { return }
+        let detail: String
+        switch outcome {
+        case .played(let seconds): detail = String(format: "played %.2f s", seconds)
+        case .cut(let at, let reason): detail = String(format: "cut %@ at %.2f s", reason, at)
+        case .failed(let reason, _): detail = "failed: " + reason
+        case .refused(let reason): detail = "refused " + reason
+        }
+        record("say_done", detail: detail + ": " + id)
+        sayer?.sayDone(id, outcome)
+    }
+
+    private func speakVerbatim(_ answer: String, answeredAt: Double, sayID: String? = nil) {
         let text = Verbatim.spoken(answer)
         guard let speaker, !text.isEmpty else {
             record("verbatim_empty", detail: "nothing to say aloud in: " + answer)
@@ -3284,8 +3348,8 @@ public final class StandSession {
         }
         verbatimGeneration += 1
         let generation = verbatimGeneration, queue = self.queue
-        record("verbatim", detail: text)
-        verbatim = VerbatimTurn(generation: generation, text: text, answeredAt: answeredAt)
+        if sayID == nil { record("verbatim", detail: text) }
+        verbatim = VerbatimTurn(generation: generation, text: text, answeredAt: answeredAt, sayID: sayID)
         let stream = speaker.speak(text, voice: voice, apiKey: speakerKey,
                                    onAudio: { [weak self] pcm in queue.async { self?.verbatimAudio(pcm, generation) } },
                                    onEnd: { [weak self] problem in queue.async { self?.verbatimEnded(problem, generation) } })
@@ -3296,8 +3360,9 @@ public final class StandSession {
         guard !isClosed, let turn = verbatim, turn.generation == generation, !turn.ended else { return }
         if !turn.audioQueued {
             verbatim?.audioQueued = true
+            verbatim?.firstSoundAt = max(now, playUntil)
             roomUnanswered = false
-            record("verbatim_start", detail: String(format: "%.2f s after the answer", now - turn.answeredAt))
+            record(turn.sayID == nil ? "verbatim_start" : "say_start", detail: String(format: "%.2f s after the %@", now - turn.answeredAt, turn.sayID == nil ? "answer" : "say"))
             addTranscript(.stand, turn.text)
             if turnOpenSince != nil {
                 turnOpenSince = nil
@@ -3316,30 +3381,36 @@ public final class StandSession {
             verbatim = nil
             record("verbatim_failed", detail: problem)
             (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: false, cutAt: nil))
+            sayEnded(turn, .failed(reason: "tts: " + problem, cutAt: nil))
             return
         }
         if let problem { record("verbatim_failed", detail: "after part of it was played: " + problem) }
         let ranOut = playUntil
         queue.asyncAfter(deadline: .now() + max(0, ranOut - now)) { [weak self] in
-            guard let self, !self.isClosed, self.verbatim?.generation == generation else { return }
+            guard let self, !self.isClosed, let current = self.verbatim, current.generation == generation else { return }
             self.verbatim = nil
             if problem == nil { self.record("verbatim_played") }
             (self.brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: problem == nil, cutAt: problem == nil ? nil : ranOut))
+            let sounded = max(0, ranOut - (current.firstSoundAt ?? ranOut))
+            self.sayEnded(current, problem.map { .failed(reason: "tts: " + $0, cutAt: sounded) } ?? .played(seconds: sounded))
         }
     }
 
     /// Hush, an interruption, someone speaking, a note, a new look-up, the end: the answer being
     /// played as written stops at once. What had not sounded is dropped, and the employee hears where.
-    private func stopVerbatim(at t: Double, why: String) {
+    /// A `say` reports `cause` as its cut reason.
+    private func stopVerbatim(at t: Double, why: String, cause: String = "revoked") {
         guard let turn = verbatim else { return }
         verbatim = nil
         verbatimGeneration += 1
         turn.stream?.cancel()
         let unheard = max(0, playUntil - t)
+        let sounded = turn.firstSoundAt.map { max(0, min(t, playUntil) - $0) } ?? 0
         if turn.audioQueued, turn.ended, unheard == 0 {
             // All of it had been heard; only the note saying so was still to come.
             record("verbatim_played")
             (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: true, cutAt: nil))
+            sayEnded(turn, .played(seconds: sounded))
             return
         }
         if turn.audioQueued, unheard > 0 {
@@ -3348,6 +3419,7 @@ public final class StandSession {
         }
         record("verbatim_cut", detail: (turn.audioQueued ? String(format: "%@, %.1f s unheard: ", why, unheard) : why + ", before any of it played: ") + turn.text)
         (brain as? EmployeeBrain)?.observe(.spoken(turn.text, played: false, cutAt: t))
+        sayEnded(turn, .cut(at: sounded, reason: cause))
     }
 
     private func employeeTurnEnded() {
@@ -3386,7 +3458,7 @@ public final class StandSession {
 
     private func finish(_ reason: String) {
         guard !isClosed else { return }
-        if employeeMode { revokeEmployeeSpeech() }
+        if employeeMode { revokeEmployeeSpeech(cause: "meeting_end") }
         isClosed = true
         timer?.cancel()
         timer = nil

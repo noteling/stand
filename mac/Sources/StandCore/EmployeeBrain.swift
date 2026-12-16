@@ -56,7 +56,17 @@ public enum SayOutcome: Sendable, Equatable {
 
     /// The `say_done` line, without `v` (the connection adds it).
     public func line(id: String) -> [String: Any] {
-        [:] // stand#30 fail-first stub
+        func seconds(_ value: Double) -> Double { (max(0, value) * 100).rounded() / 100 }
+        var line: [String: Any] = ["type": "say_done", "id": id]
+        switch self {
+        case .played(let played): line["outcome"] = "played"; line["played_s"] = seconds(played)
+        case .cut(let at, let reason): line["outcome"] = "cut"; line["cut_at"] = seconds(at); line["reason"] = reason
+        case .failed(let reason, let cutAt):
+            line["outcome"] = "failed"; line["reason"] = reason
+            if let cutAt { line["cut_at"] = seconds(cutAt) }
+        case .refused(let reason): line["outcome"] = "refused"; line["reason"] = reason
+        }
+        return line
     }
 }
 

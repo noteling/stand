@@ -123,7 +123,10 @@ public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Se
         process = child
         do {
             try child.run()
-            send(["type": "begin", "meeting": meeting, "goal": brief])
+            // stand#30: `accepts` only with the setting, so the line is byte for byte as before without it.
+            var begin: [String: Any] = ["type": "begin", "meeting": meeting, "goal": brief]
+            if acceptsSay { begin["accepts"] = ["say"] }
+            send(begin)
             queue.asyncAfter(deadline: .now() + startSeconds) { [weak self] in
                 guard let self, self.persona == nil, !self.stopped else { return }
                 self.fail("The employee was not ready in time. Ordinary work may still be yielding.")
@@ -169,7 +172,10 @@ public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Se
 
     /// stand#30: the one `say_done` for a `say`.
     public func sayDone(_ id: String, _ outcome: SayOutcome) {
-        // stand#30 fail-first stub
+        queue.async {
+            guard !self.stopped else { return }
+            self.send(outcome.line(id: id))
+        }
     }
 
     public func giveUp() { queue.async { self.cancel("The response was cancelled.") } }
@@ -259,6 +265,13 @@ public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Se
                 // stand#9: final for the meeting; Stand decides what it means (nothing without a
                 // sheet). Never ends the meeting, not even when it names another meeting or none.
                 onSheetWithdrawn?(line["meeting"] as? String == meeting)
+            case "say" where acceptsSay:
+                // stand#30: exactly one say_done per say. Without an id there is nothing to answer: fail closed.
+                guard persona != nil, let id = line["id"] as? String, !id.isEmpty else {
+                    fail("The employee sent an invalid say line."); return
+                }
+                let request = SayRequest(meeting: line["meeting"] as? String ?? "", id: id, text: line["text"] as? String ?? "")
+                if let onSay { onSay(request) } else { send(SayOutcome.refused("not_ready").line(id: id)) }
             case "ended": fail("The employee meeting ended.")
             case "error": fail("Employee meeting refused: \(line["message"] as? String ?? "unknown error")")
             default: fail("The employee sent an unsupported protocol line.")
