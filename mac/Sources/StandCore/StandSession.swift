@@ -85,6 +85,7 @@ public final class StandSession {
         /// What Stand's human wrote about this meeting beforehand. Empty for none.
         public var brief = ""
         public var launchedByURL = false
+        public var request: SessionRequest?
         /// Whose voice Stand speaks with: a name from prompts/voices-gemini.txt. The panel
         /// has the choice; STAND_VOICE sets it for one run from the command line. A name
         /// that is not on the list stops the session before it starts, because the voice
@@ -639,6 +640,9 @@ public final class StandSession {
         let brainSettings = BrainSettings.load(root: root)
         // Recheck after the microphone prompt. Use this same snapshot for the
         // employee process even if brain.json changes while we connect.
+        if let request = settings.request, !request.matches(brainSettings) {
+            throw StandError("Stand employee configuration changed.")
+        }
         if settings.launchedByURL && !brainSettings.permitsLaunch {
             throw StandError("Stand URL launch is not enabled for an employee.")
         }
@@ -666,7 +670,7 @@ public final class StandSession {
         let checked = brainSettings.connectionMode == "synthetics" ? [] : await LinkedRepos.refresh(root: root, sources: library.sources, waitingAtMost: settings.linkedCheckSeconds)
         try Task.checkCancellation()
         if let brainFactory { brain = try brainFactory() }
-        else { brain = try BrainFactory.make(root: root, brief: settings.brief, settings: brainSettings) }
+        else { brain = try BrainFactory.make(root: root, brief: settings.brief, settings: brainSettings, request: settings.request) }
         if let employee = brain as? EmployeeBrain {
             employee.onMeetingEnded = { [weak self] reason in
                 self?.queue.async {

@@ -199,6 +199,13 @@ final class SessionController: ObservableObject {
         if live, let last = UserDefaults.standard.string(forKey: "StandVoice"), voices.contains(where: { $0.name == last }) { voice = last }
         brief = Project.brief(root: root)
         guard live else { return }
+        if BrainSettings.load(root: root).permitsLaunch {
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".stand-ipc")
+            listener = SessionListener(directory: dir) { [weak self] request in
+                self?.receive(request, directory: dir) ?? "unavailable"
+            }
+            if listener == nil { NSLog("Stand session listener unavailable") }
+        }
         if let saved = UserDefaults.standard.data(forKey: "StandFaceAppearance"),
            let appearance = try? AvatarAppearance.decode(saved) {
             standaloneFaceAppearance = appearance
@@ -365,9 +372,38 @@ final class SessionController: ObservableObject {
         }
     }
 
-    func start(urlBrief: String? = nil) {
+    private var owner: SessionRequest?
+    private var listener: SessionListener?
+
+    // Admission, phase change and cancellation are one main-actor transaction.
+    private func receive(_ request: SessionRequest, directory: URL) -> String {
+        guard let root, request.matches(BrainSettings.load(root: root)) else { return "disabled_or_wrong_home" }
+        if request.action == "end" {
+            guard phase == .connecting || phase == .running,
+                  owner?.meeting == request.meeting, owner?.home.utf8.elementsEqual(request.home.utf8) == true else {
+                // Fence delayed Attend even if cancellation arrived first.
+                _ = request.consume(in: directory)
+                return "mismatch"
+            }
+            stop()
+            return "accepted"
+        }
+        guard request.consume(in: directory) else { return "reused" }
+        guard phase == .idle, preparing == nil else { return "busy" }
+        guard briefSave == nil, !briefSaveFailed, let fresh = try? LaunchAction.readBrief(root: root) else {
+            return "brief_unavailable"
+        }
+        loadingBrief = true
+        brief = fresh
+        loadingBrief = false
+        start(urlBrief: fresh, request: request)
+        return "accepted"
+    }
+
+    func start(urlBrief: String? = nil, request: SessionRequest? = nil) {
         guard phase == .idle else { return }
         let id = UUID()
+        owner = request
         attempt = id
         urlMeeting = urlBrief != nil
         resetFaceIdentity()
@@ -394,6 +430,7 @@ final class SessionController: ObservableObject {
                 }
                 var settings = StandSession.Settings()
                 settings.launchedByURL = urlMeeting
+                settings.request = request
                 settings.talk = urlMeeting ? "" : talk
                 settings.brief = urlBrief ?? brief
                 settings.voice = voice
@@ -1049,7 +1086,70 @@ extension SessionController {
             precondition(opened == nil && closes == (early ? 0 : 1))
             precondition(!c.attending && c.talk == "prepared.md")
         }
+        let one = "stand-" + UUID().uuidString.lowercased()
+        let two = "stand-" + UUID().uuidString.lowercased()
+        let directory = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+        func send(_ action: String, _ id: String) -> String {
+            c.receive(SessionRequest(Data(#"{"action":"\#(action)","home":"/fixture","meeting":"\#(id)"}"#.utf8))!, directory: directory)
+        }
+        defer { try? FileManager.default.removeItem(at: directory) }
+        c.listener = SessionListener(directory: directory) { [weak c] request in
+            c!.receive(request, directory: directory)
+        }
+        precondition(c.listener != nil)
+        precondition(SessionListener(directory: directory) { _ in "unexpected" } == nil)
+        let path = directory.appendingPathComponent("control.sock").path
+        var info = stat()
+        precondition(lstat(path, &info) == 0 && info.st_mode == S_IFSOCK | 0o600)
+        let reply = try await Task.detached {
+            let client = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard client >= 0 else { throw StandError("socket failed") }
+            defer { close(client) }
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(path.utf8) + [UInt8(0)]) }
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t($0.pointee.sa_len)) }
+            }
+            let body = #"{"action":"attend","home":"/fixture","meeting":"\#(one)"}"#
+            var descriptor = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+            guard connected == 0, body.withCString({ write(client, $0, body.utf8.count) }) == body.utf8.count,
+                  shutdown(client, SHUT_WR) == 0, poll(&descriptor, 1, 2000) > 0 else {
+                throw StandError("IPC request failed")
+            }
+            var buffer = [UInt8](repeating: 0, count: 64)
+            let count = read(client, &buffer, 64)
+            return String(decoding: buffer.prefix(max(count, 0)), as: UTF8.self)
+        }.value
+        precondition(reply == "accepted\n")
+        precondition(send("attend", one) == "reused")
+        precondition(send("attend", "stand-" + UUID().uuidString.lowercased()) == "busy")
+        try await until { mic != nil }
+        precondition(send("end", "stand-" + UUID().uuidString.lowercased()) == "mismatch")
+        precondition(c.phase == .connecting && send("end", one) == "accepted")
+        precondition(c.phase == .stopping)
+        mic!.resume(returning: true)
+        mic = nil
+        try await until { c.phase == .idle }
+        precondition(send("attend", one) == "reused")
+        c.openMeeting = { session, settings in
+            precondition(settings.request?.meeting == two)
+            return try await fakeOpen(session, settings)
+        }
+        precondition(send("attend", two) == "accepted")
+        try await until { mic != nil }
+        mic!.resume(returning: true)
+        mic = nil
+        try await until { opened != nil }
+        precondition(send("end", one) == "mismatch" && c.phase == .connecting)
+        c.stop()
+        opened!.resume()
+        opened = nil
+        try await until { c.phase == .idle }
+        precondition(closes == 2)
         c.start()
+        precondition(send("end", two) == "mismatch" && c.phase == .connecting)
         try await until { mic != nil }
         precondition(!c.attending)
         mic!.resume(returning: false)

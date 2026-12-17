@@ -40,10 +40,10 @@ stripping its own run fence through Stand.
 
 ## Optional Mac launch links
 
-Leave this off unless you trust other apps and links on this Mac. **Any caller**
-can ask Stand to start listening with the configured employee or end the
-current session, including one started from the panel. The URL does not
-authenticate the caller. Stand adds no confirmation dialog.
+Leave this off unless you trust other apps and links on this Mac. These
+manual shortcuts have no caller check or confirmation dialog. A link can
+start listening with the configured employee or end **any** current session,
+including a panel or IPC session. Never use links for automated cleanup.
 
 To enable both actions, add `"allowLaunchURL": true` to the employee configuration
 above. Use the JSON boolean, not a string or number. In a packaged installation
@@ -62,6 +62,38 @@ Never put the brief or credentials in a URL. A successful `open` does not
 confirm Stand joined or stopped; check the panel. These links do not control
 Zoom. Remove the flag or set it to false to disable both links. This does
 not stop a running meeting; use the panel to end it.
+
+## Session-bound control (Mac 0.3.1)
+
+With the same explicit Synthetics configuration and `allowLaunchURL: true`
+at app startup, running Stand also listens on `~/.stand-ipc/control.sock`
+(Unix stream, directory 0700, socket 0600). Restart after changing the flag.
+Stand rechecks opt-in and the exact expanded employee home on each request
+and again before connecting. If disabled mid-session, use the panel to stop.
+No socket is started by default. There is no network listener or app launch.
+
+Send one UTF-8 JSON object (at most 4096 bytes within one second), then
+shut down the write half. For example:
+
+```json
+{"action":"attend","home":"/Users/example/employee","meeting":"stand-174a5dfa-e442-4a26-8620-fcb037c9d827"}
+```
+
+Use a fresh random lowercase UUIDv4 prefixed with `stand-` for each attempt.
+Stand reads its saved brief just as for manual Attend. It only accepts from
+idle and passes this ID to Floor. Send `"action":"end"` with the **same**
+home and ID to cancel startup or stop that session. This cannot end a
+manual or different session. The panel can still stop any session.
+
+The reply is one line: `accepted` means startup or stop **requested**, not
+connected or stopped. Refusals: `busy`, `mismatch`, `disabled_or_wrong_home`,
+`brief_unavailable`, `reused` (including failure to reserve the ID), `invalid`
+or `unavailable`. Missing reply means unknown; never fall back to a URL.
+Empty ID files in the private directory prevent reuse across restarts,
+including after busy refusal or cancellation arriving first. Keep them.
+The ID prevents accidental cross-session cleanup, **not** access by other
+processes running as this user: they can read the IDs, send commands or
+change the files. Neither path accepts a brief or key from the caller.
 
 ## Who controls speech
 
