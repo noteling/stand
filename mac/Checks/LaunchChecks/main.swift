@@ -32,6 +32,16 @@ func checks() throws {
         precondition(action([attend]) == nil && action([end]) == nil)
     }
     try write(valid)
+    let id = "stand-" + UUID().uuidString.lowercased()
+    func request(_ meeting: String, home: String = "/fixture", action: String = "attend") -> SessionRequest? {
+        SessionRequest(Data(#"{"action":"\#(action)","home":"\#(home)","meeting":"\#(meeting)"}"#.utf8))
+    }
+    let r = request(id)!
+    precondition(r.matches(BrainSettings.load(root: root)))
+    precondition(!request(id, home: "/other")!.matches(BrainSettings.load(root: root)))
+    precondition(request(id, action: "talk") == nil && request("../bad") == nil)
+    precondition(request(id.uppercased()) == nil)
+    precondition(r.consume(in: root) && !r.consume(in: root))
     precondition(action([attend]) == .attend && action([end]) == .end)
     precondition(action([]) == nil && action([attend, end]) == nil)
     for bad in ["stand://attend/", "stand://attend?", "stand://attend?brief=X", "stand://end#",

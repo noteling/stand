@@ -237,7 +237,8 @@ public enum BrainFactory {
         try make(root: root, brief: brief, settings: BrainSettings.load(root: root))
     }
 
-    static func make(root: URL, brief: String?, settings: BrainSettings) throws -> Brain? {
+    static func make(root: URL, brief: String?, settings: BrainSettings, request: SessionRequest? = nil) throws -> Brain? {
+        if let request, !request.matches(settings) { throw StandError("Stand employee configuration changed.") }
         if settings.connectionMode == "synthetics" {
             guard !settings.syntheticsHome.isEmpty, !settings.syntheticsKeyFile.isEmpty else {
                 throw StandError("Synthetics mode needs syntheticsHome and syntheticsKeyFile in brain.json.")
@@ -246,7 +247,7 @@ public enum BrainFactory {
                                    home: NotesSource.expand(settings.syntheticsHome),
                                    keyFile: NotesSource.expand(settings.syntheticsKeyFile),
                                    brief: brief ?? Project.brief(root: root),
-                                   acceptsSay: settings.syntheticsSay)
+                                   acceptsSay: settings.syntheticsSay, request: request)
         }
         let library = NotesLibrary(root: root, settings: settings)
         let key = Project.setting("ANTHROPIC_API_KEY", root: root)

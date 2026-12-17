@@ -42,7 +42,7 @@ public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Se
     private let command: [String], home: String, keyFile: String, brief: String
     private let startSeconds: Double, answerSeconds: Double
     private let acceptsSay: Bool
-    private let meeting = "stand-" + UUID().uuidString.lowercased()
+    private let meeting: String
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
@@ -61,7 +61,9 @@ public final class SyntheticsBrain: EmployeeBrain, EmployeeSaying, @unchecked Se
     }
 
     public init(command: [String], home: String, keyFile: String, brief: String,
-                startSeconds: Double = 90, answerSeconds: Double = 60, acceptsSay: Bool = false) {
+                startSeconds: Double = 90, answerSeconds: Double = 60, acceptsSay: Bool = false,
+                request: SessionRequest? = nil) {
+        meeting = request?.meeting ?? "stand-" + UUID().uuidString.lowercased()
         self.command = command; self.home = home; self.keyFile = keyFile; self.brief = brief
         self.acceptsSay = acceptsSay
         self.startSeconds = startSeconds; self.answerSeconds = answerSeconds

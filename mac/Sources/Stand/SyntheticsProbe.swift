@@ -1935,8 +1935,10 @@ for raw in sys.stdin:
         // On: begin lists `say`; the line reaches onSay; say_done is one line.
         do {
             try? FileManager.default.removeItem(at: out)
+            let meeting = "stand-" + UUID().uuidString.lowercased()
+            let data = try JSONEncoder().encode(["action": "attend", "home": directory.path, "meeting": meeting])
             let brain = SyntheticsBrain(command: [python, script.path, out.path], home: directory.path, keyFile: "fixture-key-path",
-                                         brief: "fixture", startSeconds: 2, answerSeconds: 1, acceptsSay: true)
+                                         brief: "fixture", startSeconds: 2, answerSeconds: 1, acceptsSay: true, request: SessionRequest(data))
             let got = Counter(), ended = Counter()
             let seen = SayBox()
             brain.onSay = { request in seen.set(request); got.add(1) }
@@ -1948,6 +1950,7 @@ for raw in sys.stdin:
             try await wait("say_done written") { lines().contains { $0["type"] as? String == "say_done" } }
             let begin = lines().first ?? [:]
             let done = lines().first { $0["type"] as? String == "say_done" } ?? [:]
+            try check(begin["meeting"] as? String == meeting, "IPC meeting ID reaches Floor begin")
             try check((begin["accepts"] as? [String]) == ["say"], "say on: begin carries accepts [say]")
             try check(seen.value == SayRequest(meeting: brain.meetingID, id: "S1", text: "One line, as written.") && ended.value == 0,
                       "say on: the say line reaches the session, the meeting goes on")
